@@ -21,7 +21,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import fps, updates
-from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, swap_list, swap_record, PART_KEYS
+from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, norm_styles, swap_list, swap_record, PART_KEYS
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗 WB 主战者换皮'
@@ -114,12 +114,51 @@ class Backend:
         self.quit_event = threading.Event()
         self.app_update = None      # 工具新版本检查结果
         self.app_update_checking = False
-        self.fps = None             # 120 帧补丁状态（读游戏文件，只在需要时刷新）
+        self.httpd = None           # main() 里设置；自动更新重启前要先关掉它让出端口
+        self.port = None
+        self.fps = None            # 120 帧补丁状态（读游戏文件，只在需要时刷新）
+        self.whats_new = None       # 刚升级过：这次要弹出的更新公告
         threading.Thread(target=self._watch_game, daemon=True).start()
         if not demo:
             t = threading.Timer(3.0, lambda: self.check_app_update(auto=True))
             t.daemon = True
             t.start()
+            self._init_whats_new()
+
+    def _init_whats_new(self):
+        """工具升级后（自动更新或手动换了 exe）第一次打开：从 GitHub 取这几版的更新说明，界面弹出公告。
+        全新安装（还没有配置文件）不弹。"""
+        last = self.cfg.get('last_version') or ''
+        if last == VERSION:
+            return
+        cur = updates.parse_version(VERSION)
+        upgraded = (updates.parse_version(last) < cur) if last else os.path.exists(self.cfg_path)
+        try:
+            self.cfg['last_version'] = VERSION
+            self._save_cfg()
+        except OSError:
+            pass
+        if not upgraded:
+            return
+
+        def run():
+            try:
+                notes = updates.release_notes(last, VERSION, f'SVWBSkinSwap/{VERSION}')
+            except Exception as ex:
+                self.log(f'取更新说明失败：{ex}', 'debug')
+                return
+            notes = [n for n in notes if n.get('notes')]
+            if notes:
+                with self.lock:
+                    self.whats_new = {'from': last, 'to': VERSION, 'notes': notes}
+                self.log(f'已更新到 v{VERSION}' + (f'（之前是 v{last}）' if last else ''), 'ok')
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def ack_whats_new(self):
+        with self.lock:
+            self.whats_new = None
+        return self.state()
 
     # ------------------------------------------------------------ config / log
     def _load_cfg(self):
@@ -189,9 +228,12 @@ class Backend:
                 'parts': PART_KEYS,
                 'dirty': (sorted(swap_list(plan), key=repr) != sorted(swap_list(applied), key=repr)
                           or sorted(self._card_art()) != sorted(self._card_art_applied())
+                          or self._card_style() != self._card_style_applied()
                           or bool(self.sw and not self.demo and self.sw.logic_stale())),
                 'cardArt': self._card_art(),
                 'cardArtApplied': self._card_art_applied(),
+                'cardStyle': {str(k): v for k, v in self._card_style().items()},
+                'cardStyleApplied': {str(k): v for k, v in self._card_style_applied().items()},
                 'skins': {'ver': self.skins_ver, 'loading': self.loading, 'count': len(self.skins)},
                 'task': dict(self.task) if self.task else None,
                 'result': self.result,
@@ -199,8 +241,10 @@ class Backend:
                 'prewarm': dict(self.prewarm),
                 'health': dict(self.health) if self.health else None,
                 'meta': dict(self.meta_info) if self.meta_info else None,
-                'appUpdate': dict(self.app_update or {}, checking=self.app_update_checking, current=VERSION),
+                'appUpdate': dict(self.app_update or {}, checking=self.app_update_checking, current=VERSION,
+                                  canInstall=self.can_install()[0], installWhy=self.can_install()[1]),
                 'fps': dict(self.fps, want=self.cfg.get('fps120')) if self.fps else None,
+                'whatsNew': dict(self.whats_new) if self.whats_new else None,
             }
 
     @staticmethod
@@ -254,6 +298,7 @@ class Backend:
             raise ApiError('正在执行：' + self.task['label'] + '，完成后再更换目录', 409)
         sw = SkinSwapper(path, self.data_dir, log=lambda m: self.log(m))
         sw.card_art = [int(c) for c in self.cfg.get('card_art') or []]
+        sw.card_style = norm_styles(self.cfg.get('card_style'))
         with self.lock:
             self.sw = sw
             self.game_error = None
@@ -359,7 +404,7 @@ class Backend:
 
     def image(self, kind, sid):
         sw = self.sw
-        if not sw or not re.fullmatch(r'\d{1,8}', sid or ''):
+        if not sw or not re.fullmatch(r'\d{1,10}', sid or ''):
             return None
         key = (kind, sid)
         with self.lock:
@@ -411,6 +456,34 @@ class Backend:
                 self.sw.card_art = ids
         return self.state()
 
+    def _card_style(self):
+        return norm_styles(self.cfg.get('card_style'))
+
+    def _card_style_applied(self):
+        return norm_styles(self.sw.state.get('card_style')) if self.sw and not self.demo else {}
+
+    def card_styles_payload(self):
+        if not self.sw or self.demo:
+            return {'cards': []}
+        try:
+            return {'cards': self.sw.card_style_list()}
+        except Exception as ex:
+            raise ApiError(f'读取卡牌风格失败：{ex}')
+
+    def set_card_style(self, styles):
+        if not isinstance(styles, dict):
+            raise ApiError('styles 必须是对象')
+        st = {k: v for k, v in norm_styles(styles).items() if v}
+        with self.lock:
+            self.cfg['card_style'] = {str(k): v for k, v in st.items()}
+            self._save_cfg()
+            if self.sw:
+                self.sw.card_style = st
+        return self.state()
+
+    def _has_cards(self):
+        return bool(self.cfg.get('card_art') or self.cfg.get('card_style'))
+
     def _kick_precompute(self, swaps):
         """选好方案就在后台预先算好（结果进缓存），点“一键替换”时只剩写文件。"""
         if self.demo or not self.sw or not swaps:
@@ -454,12 +527,13 @@ class Backend:
             ok, summary, extra = True, '', {}
             try:
                 summary, extra = fn()
-                self._set_health(False, '替换已是最新' if kind == 'apply' else '已还原')
+                if kind in ('apply', 'revert'):
+                    self._set_health(False, '替换已是最新' if kind == 'apply' else '已还原')
             except Exception as ex:
                 ok, summary = False, str(ex)
                 self.log(f'{label}失败：{ex}', 'error')
                 self.log(traceback.format_exc(), 'debug')
-            if kind != 'restore':
+            if kind in ('apply', 'revert'):
                 self.refresh_meta()
             with self.lock:
                 self.task = None
@@ -514,11 +588,13 @@ class Backend:
         self._require_game()
         self._require_idle()
         swaps = [tuple(s) for s in self.cfg.get('swaps', [])]
-        if not swaps and not self.cfg.get('card_art'):
+        if not swaps and not self._has_cards():
             return self._start_task('revert', '还原', self._do_revert)
         art = self._card_art()
+        sty = self._card_style()
         self.log('开始替换：' + '，'.join([f'{self._name(a)} → {self._name(b)}' + ('' if parts is None else f'（只替换 {len(parts)} 部分）')
-                                          for a, b, parts in swap_list(swaps)] + ([f'卡面异画 {len(art)} 张'] if art else [])), 'info')
+                                          for a, b, parts in swap_list(swaps)] + ([f'卡面异画 {len(art)} 张'] if art else [])
+                                         + ([f'卡牌风格 {len(sty)} 张'] if sty else [])), 'info')
         return self._start_task('apply', '替换', lambda: self._do_apply(swaps))
 
     def revert(self, clear_plan=True):
@@ -528,8 +604,10 @@ class Backend:
             with self.lock:
                 self.cfg['swaps'] = []
                 self.cfg['card_art'] = []
+                self.cfg['card_style'] = {}
                 if self.sw:
                     self.sw.card_art = []
+                    self.sw.card_style = {}
                 self._save_cfg()
         return self._start_task('revert', '还原', self._do_revert)
 
@@ -537,7 +615,7 @@ class Backend:
         if self.demo:
             need = sorted(map(list, swaps)) != sorted(self.demo_applied)
             return need, ('替换方案有变化' if need else '没有变化')
-        if not swaps and not self.cfg.get('card_art') and not self._applied():
+        if not swaps and not self._has_cards() and not self._applied():
             return False, '没有设置替换'
         return self.sw.needs_update(swaps)
 
@@ -704,7 +782,7 @@ class Backend:
                 info = updates.check(VERSION, f'SVWBSkinSwap/{VERSION}')
                 info['time'] = time.time()
                 if info['newer']:
-                    self.log(f'发现新版本 v{info["latest"]}（当前 v{VERSION}），点左上角的版本号可以打开下载页', 'warn')
+                    self.log(f'发现新版本 v{info["latest"]}（当前 v{VERSION}），点左上角的版本号即可自动更新', 'warn')
                 elif not auto:
                     self.log(f'已是最新版本（v{VERSION}）', 'ok')
             except Exception as ex:
@@ -717,6 +795,75 @@ class Backend:
 
         threading.Thread(target=run, daemon=True).start()
         return self.state()
+
+    def can_install(self):
+        """能不能一键更新：返回 (能否, 不能的原因)。"""
+        info = self.app_update or {}
+        if not info.get('newer'):
+            return False, '已是最新版本'
+        if not getattr(sys, 'frozen', False):
+            return False, '从源码运行时不能自动更新'
+        if not info.get('download'):
+            return False, '这个版本在 GitHub 上还没有可下载的 exe'
+        return True, ''
+
+    def install_update(self):
+        """下载新版 exe → 校验 → 旧 exe 改名成 .old（运行中的 exe 不能覆盖，但能改名）→ 新 exe 放到原来的名字 → 重启。"""
+        ok, why = self.can_install()
+        if not ok:
+            raise ApiError(why)
+        exe = sys.executable
+        folder = os.path.dirname(exe)
+        if not _writable(folder):
+            raise ApiError(f'工具所在的文件夹不能写入（{folder}），没法自动更新。请打开更新页面手动下载')
+        info = dict(self.app_update)
+        ver = info['latest']
+        self.log(f'开始下载新版本 v{ver}' + (f'（{info["size"] / 1048576:.1f} MB）' if info.get('size') else ''), 'info')
+
+        def prog(done, total):
+            mb = done / 1048576
+            self._progress(done, total, f'{mb:.1f} / {total / 1048576:.1f} MB' if total else f'{mb:.1f} MB')
+
+        def fn():
+            new = exe + '.download'
+            updates.download_exe(info, new, f'SVWBSkinSwap/{VERSION}', prog)
+            self._progress(1, 1, '下载完成，正在替换…')
+            old = exe + '.old'
+            try:
+                if os.path.exists(old):
+                    os.remove(old)
+            except OSError:
+                old = f'{exe}.old-{int(time.time())}'
+            os.replace(exe, old)
+            try:
+                os.replace(new, exe)
+            except OSError:
+                os.replace(old, exe)            # 新的放不上去就把旧的改回来
+                raise
+            self.log(f'已下载并替换成 v{ver}（校验通过），正在重新打开工具…', 'ok')
+            threading.Thread(target=self._restart, args=(exe,), daemon=True).start()
+            return f'已更新到 v{ver}，正在重新打开…', {'restart': True, 'version': ver}
+
+        return self._start_task('update', '更新工具', fn)
+
+    def _restart(self, exe):
+        """关掉本进程的 HTTP 服务（让出端口），启动新版 exe，然后退出。界面窗口会自己连上新版并刷新。"""
+        time.sleep(1.5)                         # 让界面先收到“正在重新打开”的结果
+        try:
+            if self.httpd:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+        except Exception:
+            pass
+        try:
+            launch_exe(exe, restart_args(self.port), os.path.join(self.data_dir, 'restart.log'))
+        except Exception as ex:
+            print(f'启动新版本失败：{ex}', flush=True)
+            try:
+                os.startfile(exe)
+            except OSError:
+                pass
+        self.quit_event.set()
 
     def open_path(self, what):
         if what == 'release':
@@ -771,6 +918,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _touch(self):
         self.backend.last_seen = time.time()
+        self.backend.bye_at = None          # 页面刷新时会先发 bye 再重新连上，连上了就不算关闭
 
     # ---------------------------------------------------------------- GET
     def do_HEAD(self):
@@ -790,6 +938,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(b.state())
                 if path == '/api/skins':
                     return self._json(b.skins_payload())
+                if path == '/api/card_styles':
+                    return self._json(b.card_styles_payload())
                 if path == '/api/cards':
                     return self._json(b.cards_payload())
                 if path == '/api/log':
@@ -799,7 +949,7 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/detect':
                     return self._json({'dirs': b.detect()})
                 raise ApiError('未知接口', 404)
-            m = re.fullmatch(r'/img/([a-z]+)/(\d{1,8})(?:\.webp)?', path)
+            m = re.fullmatch(r'/img/([a-z]+)/(\d{1,10})(?:\.webp)?', path)
             if m:
                 return self._image(m.group(1), m.group(2))
             return self._static(path)
@@ -862,6 +1012,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.set_fps(bool(body.get('on'))))
             if path == '/api/options':
                 return self._json(b.set_options(body))
+            if path == '/api/card_style':
+                return self._json(b.set_card_style(body.get('styles')))
             if path == '/api/card_art':
                 return self._json(b.set_card_art(body.get('ids')))
             if path == '/api/apply':
@@ -872,6 +1024,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.check())
             if path == '/api/app_update':
                 return self._json(b.check_app_update())
+            if path == '/api/app_update/install':
+                return self._json(b.install_update())
+            if path == '/api/whats_new/ack':
+                return self._json(b.ack_whats_new())
             if path == '/api/restore_meta':
                 return self._json(b.restore_meta())
             if path == '/api/open':
@@ -937,6 +1093,88 @@ def _ping(port):
             return json.loads(r.read().decode('utf-8')).get('app') == APP_ID
     except Exception:
         return False
+
+
+# ======================================================================= 自动更新后重启
+def restart_args(port):
+    """新版本用的命令行：沿用这次的参数，端口固定成现在这个（窗口才能直接连上新版本）。
+    只用老版本也认识的参数，从任何版本更新过去都能启动。"""
+    args, skip = [], False
+    for a in sys.argv[1:]:
+        if skip:
+            skip = False
+        elif a == '--port':
+            skip = True
+        elif not a.startswith('--port='):
+            args.append(a)
+    return args + (['--port', str(port)] if port else [])
+
+
+def clean_env():
+    """给新启动的 exe 用的环境变量。PyInstaller 单文件程序把解包目录等信息放在环境变量里（_PYI_*），
+    运行时钩子还可能把解包目录加进 PATH 等变量；新 exe 继承了会去用本进程的解包目录（本进程退出时就删掉），
+    所以凡是指向它的都去掉。"""
+    mei = os.path.normcase(getattr(sys, '_MEIPASS', '') or '')
+    env = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if ku.startswith('_PYI') or ku == '_MEIPASS2' or ku == 'SVWB_RESTARTED':
+            continue
+        if mei and mei in os.path.normcase(v):
+            if ku != 'PATH':
+                continue
+            v = os.pathsep.join(p for p in v.split(os.pathsep) if mei not in os.path.normcase(p))
+        env[k] = v
+    env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+    return env
+
+
+def launch_exe(exe, args, log_path=None):
+    """以独立进程启动新版 exe（本进程马上要退出）。新进程的输出记在 log_path，方便排查。"""
+    env = clean_env()
+    env['SVWB_RESTARTED'] = '1'
+    log = None
+    if log_path:
+        try:
+            log = open(log_path, 'ab')
+            log.write(f'\n===== {time.strftime("%Y-%m-%d %H:%M:%S")} 从 v{VERSION} 启动新版本：{exe} {args}\n'.encode('utf-8'))
+            log.flush()
+        except OSError:
+            log = None
+    out = log or subprocess.DEVNULL
+    flags = 0x00000008 | 0x00000200          # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    try:
+        for extra in (0x01000000, 0):        # CREATE_BREAKAWAY_FROM_JOB：能脱离就脱离本进程所在的作业
+            try:
+                return subprocess.Popen([exe] + args, env=env, cwd=os.path.dirname(exe), creationflags=flags | extra,
+                                        close_fds=True, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+            except OSError:
+                if not extra:
+                    raise
+    finally:
+        if log:
+            log.close()
+
+
+def cleanup_old_exe():
+    """删掉自动更新留下的旧版本（xxx.exe.old）和没下完的文件。旧进程可能还没完全退出，多试几次。"""
+    exe = sys.executable
+    folder, name = os.path.split(exe)
+    for _ in range(40):
+        left = 0
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return
+        for n in names:
+            if n.startswith(name + '.old') or n == name + '.download':
+                try:
+                    os.remove(os.path.join(folder, n))
+                except OSError:
+                    left += 1
+        if not left:
+            return
+        time.sleep(1.5)
 
 
 def selftest(args):
@@ -1080,9 +1318,13 @@ def main(argv=None):
     ap.add_argument('--demo', action='store_true')
     ap.add_argument('--no-browser', action='store_true')
     ap.add_argument('--selftest', action='store_true', help='自检：读取皮肤并导出图片，结果写入 data/selftest.txt')
-    args = ap.parse_args(argv)
+    args, _unknown = ap.parse_known_args(argv)     # 不认识的参数忽略（自动更新时新旧版本互相启动）
     if args.selftest:
         return selftest(args)
+    restarted = os.environ.pop('SVWB_RESTARTED', '') == '1'      # 自动更新后由旧版本启动
+    os.environ.pop('PYINSTALLER_RESET_ENVIRONMENT', None)
+    if getattr(sys, 'frozen', False):
+        threading.Thread(target=cleanup_old_exe, daemon=True).start()
 
     data_dir = args.data_dir or pick_data_dir()
     os.makedirs(data_dir, exist_ok=True)
@@ -1102,14 +1344,21 @@ def main(argv=None):
         # 已经开着一个了：直接再打开一个窗口
         open_window(f'http://127.0.0.1:{port}/', data_dir)
         return
-    try:
-        httpd = Server(('127.0.0.1', port), Handler)
-    except OSError:
-        if args.port:
-            raise
+    httpd = None
+    for attempt in range(20 if restarted else 1):        # 刚更新完：旧版本可能还没让出端口，等一会儿
+        try:
+            httpd = Server(('127.0.0.1', port), Handler)
+            break
+        except OSError:
+            if restarted and attempt < 19:
+                time.sleep(0.5)
+            elif args.port and not restarted:
+                raise
+    if httpd is None:
         httpd = Server(('127.0.0.1', 0), Handler)
     port = httpd.server_address[1]
     backend = Backend(data_dir, demo=args.demo)
+    backend.httpd, backend.port = httpd, port
     Handler.backend = backend
     Handler.web_dir = web_dir
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -1139,7 +1388,13 @@ def main(argv=None):
         print(url, flush=True)
         backend.quit_event.wait()
     else:
-        proc = open_window(url, data_dir)
+        proc, t0 = None, time.time()
+        if restarted:
+            # 自动更新后：原来的窗口还开着的话会自己连上来并刷新，不用再开一个
+            while time.time() - t0 < 8 and backend.last_seen <= t0 and not backend.quit_event.is_set():
+                time.sleep(0.25)
+        if not (restarted and backend.last_seen > t0):
+            proc = open_window(url, data_dir)
         started = time.time()
         while not backend.quit_event.wait(1.0):
             idle = time.time() - backend.last_seen

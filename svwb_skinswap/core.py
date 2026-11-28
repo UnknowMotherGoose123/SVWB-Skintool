@@ -109,6 +109,17 @@ def swap_record(a, b, parts):
 
 
 # 界面用图片：kind -> [(资源名模板, 最大尺寸或 None)]，按顺序找第一个存在的
+def norm_styles(d):
+    """卡牌风格设置统一成 {int 卡 ID: int 风格 ID}，方便比较。"""
+    out = {}
+    for k, v in (d or {}).items():
+        try:
+            out[int(k)] = int(v)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 IMAGE_KINDS = {
     'thumb': [('UI/LeaderSkinThumbnail/utx_base_leaderskin_thumbnail_{id}', (342, 370)),
               ('UI/ClassChar/utx_pict_leader_{id}_00', (370, 370))],
@@ -123,6 +134,7 @@ IMAGE_KINDS = {
     'deck': [('UI/Deck/utx_tex_deck_set_leader_{id}_char', None)],
     'header': [('Card/Header/log_leader_{id}', None)],
     'card': [('Card/Header/log_{id}0', None)],                 # 卡牌在卡组列表里的横条图（普通卡 ID）
+    'cardtex': [('Assets/_Wizard2Resources/Card/Textures/{id}', (300, 300))],   # 卡面贴图（卡面资源 ID）
 }
 
 
@@ -518,6 +530,7 @@ class SkinSwapper:
         self._pre_lock = threading.Lock()
         self._pre = None
         self.card_art = []                      # 卡面换成动态异画的卡（普通卡 ID），见 _rewrite_cards
+        self.card_style = {}                    # 卡牌风格：{普通卡 ID: 风格 ID}，见 _rewrite_card_styles
         self.state = self._load_state()
 
     # ------------------------------------------------------------ state
@@ -941,6 +954,8 @@ class SkinSwapper:
                             report.append('主数据：已让原皮肤按来源皮肤的方式加载进化演出/战斗边框/进化点插图，并同步立绘摆放位置')
                         if self.card_art:
                             report.append(f'卡面：{len(self.card_art)} 张卡显示成动态异画（普通版和闪卡版都换）')
+                        if self.card_style:
+                            report.append(f'卡牌风格：{len(self.card_style)} 张卡换成了指定的风格')
 
         # 写入：先备份原文件，再原子替换
         if progress:
@@ -968,6 +983,8 @@ class SkinSwapper:
             self.state = {'engine': 'inplace', 'files': written, 'applied': [swap_record(*s) for s in swaps],
                           'card_art': [int(c) for c in self.card_art] if MASTER_NAME in
                           {v['name'] for v in written.values()} else [],
+                          'card_style': {str(k): int(v) for k, v in self.card_style.items()} if MASTER_NAME in
+                          {v['name'] for v in written.values()} else {},
                           'hotfix': code_rec,
                           'logic': APPLY_LOGIC, 'time': time.time()}
             self._save_state()
@@ -1340,10 +1357,11 @@ class SkinSwapper:
             if changed:
                 mm.set_table(table, sorted(by.values(), key=lambda r: r[0]), high=True)
                 n_tf += 1
+        n_style = self._rewrite_card_styles(mm)     # 先换风格，同一张卡也选了动态异画时以异画为准
         n_card = self._rewrite_cards(mm)
-        if not n and not n_evo and not n_tf and not n_card:
+        if not n and not n_evo and not n_tf and not n_card and not n_style:
             return mdata, 0, 0
-        return mm.build(), n, n_evo + n_tf + n_card
+        return mm.build(), n, n_evo + n_tf + n_card + n_style
 
     def card_art_list(self):
         """可以换成动态异画的卡：[{id: 普通卡 ID, hp: 高级异画卡 ID, name}]。"""
@@ -1365,6 +1383,59 @@ class SkinSwapper:
             ok = all(self._file_ok(rows[n]) for n in (f'Card/Materials/{res}_2_M', f'Prefabs/Foil/{res}') if n in rows)
             out.append({'id': base, 'hp': hp[0], 'name': lab.get(f'CN_{base}') or r[1], 'downloaded': ok})
         return out
+
+    def card_style_list(self):
+        """有卡牌风格的卡：[{id: 普通卡 ID, name, orig: 原卡面资源, styles: [{sid, name, res, downloaded}]}]。"""
+        rows = self._rows()
+        mrow = rows.get(MASTER_NAME)
+        data = self._read_orig(mrow) if mrow else None
+        if not data:
+            return []
+        mm = MasterMemory(data)
+        cm = {r[0]: r for r in mm.table('CardMaster')}
+        lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        groups = {}
+        for r in mm.table('CardStyleResource'):
+            groups.setdefault(r[0], []).append(r)
+        cards = {}
+        for sid, rs in groups.items():
+            # 这个风格对应的“主卡”：普通卡（FoilType 0、1 开头），一个风格可能同时覆盖原卡和它的激奏/纹章版
+            for r in rs:
+                c = cm.get(r[1])
+                if not c or c[5] != 0 or str(c[0])[0] != '1':
+                    continue
+                res = r[2]
+                n = f'Card/Materials/{res}_M'
+                ok = n in rows and self._file_ok(rows[n])
+                ent = cards.setdefault(c[0], {'id': c[0], 'name': lab.get(f'CN_{c[0]}') or str(c[0]), 'orig': c[2],
+                                              'styles': []})
+                ent['styles'].append({'sid': sid, 'name': lab.get(f'CN_{sid}') or '', 'res': res, 'downloaded': ok})
+        out = sorted(cards.values(), key=lambda e: e['id'])
+        for e in out:
+            e['styles'].sort(key=lambda x: x['sid'])
+            for i, st in enumerate(e['styles']):
+                st['name'] = st['name'] or (f'风格 {i + 1}' if len(e['styles']) > 1 else '风格')
+        return out
+
+    def _rewrite_card_styles(self, mm):
+        """把 card_style 里的卡显示成选中的卡牌风格：CardStyleResource 里这个风格的每一行
+        （普通版、闪卡版、欢迎卡、初始卡组版……）都把 CardMaster 的卡面资源改成风格的资源。卡 ID 不变。"""
+        if not self.card_style:
+            return 0
+        want = {int(v) for v in self.card_style.values()}
+        cmt = mm.table('CardMaster')
+        by = {r[0]: r for r in cmt}
+        n = 0
+        for r in mm.table('CardStyleResource'):
+            if r[0] not in want:
+                continue
+            c = by.get(r[1])
+            if c and c[2] != r[2]:
+                c[2] = r[2]
+                n += 1
+        if n:
+            mm.set_table('CardMaster', cmt, high=True)
+        return n
 
     def _rewrite_cards(self, mm):
         """把 card_art 里的卡（普通版和闪卡版）显示成它的动态异画：
@@ -1480,6 +1551,8 @@ class SkinSwapper:
             return True, '替换方案有变化'
         if sorted(map(int, self.card_art)) != sorted(map(int, self.state.get('card_art') or [])):
             return True, '卡面异画设置有变化'
+        if norm_styles(self.card_style) != norm_styles(self.state.get('card_style')):
+            return True, '卡牌风格设置有变化'
         if self.card_art and any(st['state'] in ('orig', 'partial') for st in hotfix.status(self.data_dir)):
             return True, '游戏更新了代码文件，卡面异画需要重新替换一次'
         if self.logic_stale():

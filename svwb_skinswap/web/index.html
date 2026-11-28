@@ -184,6 +184,10 @@
           <div class="cardart-text"><b>卡面异画</b><span id="cardArtSum">把普通卡显示成带动画的高级异画</span></div>
           <button class="btn btn-ghost btn-sm" id="btnCardArt" type="button">选择卡牌</button>
         </div>
+        <div class="cardart-bar" id="cardStyleBar">
+          <div class="cardart-text"><b>卡牌风格</b><span id="cardStyleSum">把卡显示成联动、Q 版等其它卡牌风格</span></div>
+          <button class="btn btn-ghost btn-sm" id="btnCardStyle" type="button">选择风格</button>
+        </div>
         <button class="btn btn-gold btn-lg" id="btnApply" type="button"><svg class="ico"><use href="#i-bolt"/></svg><span id="applyText">一键替换</span></button>
         <button class="btn btn-danger-ghost" id="btnRevert" type="button"><svg class="ico"><use href="#i-undo"/></svg>全部还原</button>
         <p class="fineprint">只在你的电脑上生效，对手看到的仍是你实际装备的皮肤。替换或还原前请先完全退出游戏。</p>
@@ -244,6 +248,34 @@
     </div>
   </div>
 
+  <!-- ================= 工具更新 ================= -->
+  <div class="overlay" id="updOverlay" hidden>
+    <div class="dialog dialog-update" role="dialog" aria-modal="true" aria-labelledby="updTitle">
+      <div class="upd-icon"><svg class="ico"><use href="#i-refresh"/></svg></div>
+      <h2 id="updTitle">更新到新版本？</h2>
+      <p class="dialog-sub" id="updText"></p>
+      <pre class="upd-notes" id="updNotes" hidden></pre>
+      <div class="dialog-actions" id="updActions">
+        <button class="btn btn-ghost" id="updLater" type="button">以后再说</button>
+        <button class="btn btn-ghost" id="updPage" type="button">打开更新页面</button>
+        <button class="btn btn-gold" id="updGo" type="button">立即更新</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 更新公告（升级后第一次打开时弹出） ================= -->
+  <div class="overlay" id="newsOverlay" hidden>
+    <div class="dialog dialog-news" role="dialog" aria-modal="true" aria-labelledby="newsTitle">
+      <div class="upd-icon"><svg class="ico"><use href="#i-check"/></svg></div>
+      <h2 id="newsTitle">已更新</h2>
+      <p class="dialog-sub" id="newsSub"></p>
+      <div class="news-list" id="newsList"></div>
+      <div class="dialog-actions">
+        <button class="btn btn-gold" id="newsOk" type="button">知道了</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ================= 卡面异画 ================= -->
   <div class="overlay" id="cardOverlay" hidden>
     <div class="dialog dialog-cards" role="dialog" aria-modal="true" aria-labelledby="cardTitle">
@@ -258,6 +290,25 @@
         <button class="btn btn-ghost" id="cardClear" type="button">全部取消</button>
         <button class="btn btn-ghost" id="cardCancel" type="button">取消</button>
         <button class="btn btn-violet" id="cardSave" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 卡牌风格 ================= -->
+  <div class="overlay" id="styleOverlay" hidden>
+    <div class="dialog dialog-cards dialog-styles" role="dialog" aria-modal="true" aria-labelledby="styleTitle">
+      <h2 id="styleTitle">换成其它卡牌风格</h2>
+      <p class="dialog-sub">每张卡点一下想要的风格（不用拥有这个风格）。普通版、闪卡版都会换成它。只改你电脑上的显示，卡牌本身和对手看到的都不变。同一张卡也选了「卡面异画」时以异画为准。保存后点「一键替换」生效。</p>
+      <div class="card-tools">
+        <input id="styleSearch" type="text" placeholder="搜索卡名" spellcheck="false">
+        <label class="style-only"><input type="checkbox" id="styleOnlySel">只看已选</label>
+        <span class="card-count" id="styleCount"></span>
+      </div>
+      <div class="style-list" id="styleList"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌风格…</div></div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="styleClear" type="button">全部恢复原版</button>
+        <button class="btn btn-ghost" id="styleCancel" type="button">取消</button>
+        <button class="btn btn-violet" id="styleSave" type="button">保存</button>
       </div>
     </div>
   </div>

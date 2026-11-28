@@ -92,11 +92,18 @@ const fail = (e) => toast('err', '操作失败', e.message || String(e), 6000);
 async function poll() {
   try {
     const st = await api('/api/state');
-    if (S.offline) toast('ok', '已重新连接到后台');
+    if (S.updating && st.app.version !== S.updating.from) { location.reload(); return; }   // 新版本起来了
+    if (S.offline && !S.updating) toast('ok', '已重新连接到后台');
     S.offline = false;
     onState(st);
   } catch (e) {
-    if (!S.offline) {
+    if (S.updating && Date.now() - S.updating.t > 60000) {
+      S.updating = null;
+      $('#updText').textContent = '新版本没有自动打开，请到工具所在的文件夹重新双击 exe。';
+      $('#updActions').hidden = false;
+      $('#updGo').hidden = true;
+    }
+    if (!S.offline && !S.updating) {
       S.offline = true;
       toast('err', '与工具后台的连接中断', '如果关掉了程序，请重新打开。', 8000);
       setDot('err');
@@ -117,6 +124,7 @@ function onState(st) {
   const auto = $('#autoRescan');
   if (document.activeElement !== auto) auto.checked = !!st.options.autoRescan;
   renderFps(st);
+  renderWhatsNew(st);
 
   if (st.skins.ver !== S.skinsVer && !st.skins.loading) loadSkins(st.skins.ver);
   if (st.skins.loading && !S.skins.length) renderSkeleton();
@@ -125,6 +133,7 @@ function onState(st) {
   if (sig !== S.planSig) { S.planSig = sig; renderPlan(); renderGrid(); }
   renderActions(st);
   renderCardArt(st);
+  renderCardStyle(st);
   renderTask(st.task);
 
   if (st.logSeq !== S.logSeq) loadLogs();
@@ -134,8 +143,9 @@ function onState(st) {
     else if (st.result.seq !== S.resultSeq) {
       S.resultSeq = st.result.seq;
       const r = st.result;
-      const nm = { revert: '还原', restore: '恢复', apply: '替换' }[r.kind] || '操作';
-      if (r.ok) toast('ok', `${nm}完成`, r.summary + (r.kind === 'apply' ? '。启动游戏即可看到效果。' : ''), 7000);
+      const nm = { revert: '还原', restore: '恢复', apply: '替换', update: '更新' }[r.kind] || '操作';
+      if (r.ok && r.kind === 'update' && r.restart) showRestarting(r.version);
+      else if (r.ok) toast('ok', `${nm}完成`, r.summary + (r.kind === 'apply' ? '。启动游戏即可看到效果。' : ''), 7000);
       else toast('err', `${nm}失败`, r.summary, 9000);
     }
   } else if (S.resultSeq === null) S.resultSeq = 0;
@@ -614,8 +624,8 @@ function renderActions(st) {
   const blocked = !st.game.ok || !!st.game.running || busy || !!(st.meta && st.meta.broken);
   const btn = $('#btnApply');
   const txt = $('#applyText');
-  const planN = st.plan.length + (st.cardArt || []).length;
-  const appliedN = st.applied.length + (st.cardArtApplied || []).length;
+  const planN = st.plan.length + (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length;
+  const appliedN = st.applied.length + (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length;
   let label = '一键替换', disabled = blocked;
   if (!planN && !appliedN) { disabled = true; btn.title = '先在上方选好两侧皮肤并加入方案'; }
   else if (!planN && appliedN) { label = '应用（撤销全部替换）'; btn.title = ''; }
@@ -685,7 +695,8 @@ async function onFpsToggle(e) {
 async function doApply() {
   const st = S.state;
   if (!st) return;
-  const art = (st.cardArt || []).length, artApplied = (st.cardArtApplied || []).length;
+  const art = (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length;
+  const artApplied = (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length;
   if (!st.plan.length && !art && (st.applied.length || artApplied)) { openConfirm(); return; }
   try { onState(await api('/api/apply', {})); } catch (e) { fail(e); }
 }
@@ -737,6 +748,58 @@ async function saveCards() {
   } catch (e) { fail(e); }
 }
 
+/* ------------------------------------------------------------------ 卡牌风格 */
+function styleKey(m) { return JSON.stringify(Object.keys(m || {}).sort().map((k) => [k, m[k]])); }
+function renderCardStyle(st) {
+  const sel = st.cardStyle || {}, done = st.cardStyleApplied || {};
+  const n = Object.keys(sel).length, nd = Object.keys(done).length;
+  const sum = $('#cardStyleSum');
+  if (!n && !nd) sum.textContent = '把卡显示成联动、Q 版等其它卡牌风格';
+  else if (styleKey(sel) === styleKey(done)) sum.innerHTML = `<span class="on">${n} 张已生效</span>`;
+  else if (!n) sum.innerHTML = '已全部恢复原版 · 点「一键替换」生效';
+  else sum.innerHTML = `<span class="on">已选 ${n} 张</span> · 点「一键替换」生效`;
+  $('#btnCardStyle').disabled = !st.game.ok || !!st.task;
+}
+
+async function openStyles() {
+  S.styleSel = Object.assign({}, (S.state && S.state.cardStyle) || {});
+  $('#styleSearch').value = '';
+  $('#styleOnlySel').checked = false;
+  $('#styleOverlay').hidden = false;
+  if (!S.styleCards) {
+    try { S.styleCards = (await api('/api/card_styles')).cards; } catch (e) { closeStyles(); fail(e); return; }
+  }
+  renderStyles();
+  $('#styleSearch').focus();
+}
+function closeStyles() { $('#styleOverlay').hidden = true; }
+
+function renderStyles() {
+  const q = $('#styleSearch').value.trim();
+  const only = $('#styleOnlySel').checked;
+  const all = S.styleCards || [];
+  const list = all.filter((c) => (!q || c.name.includes(q) || String(c.id).includes(q)) && (!only || S.styleSel[c.id]));
+  $('#styleList').innerHTML = list.length ? list.map((c) => {
+    const cur = Number(S.styleSel[c.id] || 0);
+    const opt = (sid, res, name, ok) => `<button type="button" class="style-opt${cur === sid ? ' on' : ''}" data-card="${c.id}" data-sid="${sid}"${ok ? '' : ' disabled title="这个风格的卡面还没下载"'}>
+        <img src="/img/cardtex/${res}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><span>${esc(name)}</span></button>`;
+    return `<div class="style-card${cur ? ' on' : ''}">
+      <div class="nm">${esc(c.name)}<small>#${c.id}</small></div>
+      <div class="style-opts">${opt(0, c.orig, '原版', true)}${c.styles.map((s) => opt(s.sid, s.res, s.name, s.downloaded)).join('')}</div>
+    </div>`;
+  }).join('') : `<div class="plan-empty">${only ? '还没有选任何风格' : '没有找到这张卡'}</div>`;
+  $('#styleCount').textContent = `已选 ${Object.keys(S.styleSel).length} 张 / 共 ${all.length} 张有风格`;
+}
+
+async function saveStyles() {
+  try {
+    onState(await api('/api/card_style', { styles: S.styleSel }));
+    closeStyles();
+    const n = Object.keys(S.styleSel).length;
+    toast('ok', '已保存卡牌风格', n ? `${n} 张卡会换成选中的风格。点「一键替换」生效。` : '点「一键替换」恢复原版卡面。');
+  } catch (e) { fail(e); }
+}
+
 /* ------------------------------------------------------------------ 工具新版本 */
 function renderVersion(st) {
   const u = st.appUpdate || {};
@@ -747,8 +810,8 @@ function renderVersion(st) {
   else if (u.error) { text = `${cur} · 检查失败`; cls = 'err'; title = `检查新版本失败：${u.error}\n点一下重试`; }
   else if (u.newer) {
     text = `新版本 v${u.latest}`; cls = 'new';
-    title = `当前 ${cur}，GitHub 上已有 v${u.latest}。点一下打开下载页${u.notes ? '\n\n' + u.notes.slice(0, 300) : ''}`;
-  } else if (u.latest) { text = `${cur} · 已是最新`; cls = 'ok'; title = `GitHub 上是 v${u.latest}。点一下重新检查`; }
+    title = `当前 ${cur}，${u.sourceName || 'GitHub'} 上已有 v${u.latest}。点一下更新${u.notes ? '\n\n' + u.notes.slice(0, 300) : ''}`;
+  } else if (u.latest) { text = `${cur} · 已是最新`; cls = 'ok'; title = `${u.sourceName || 'GitHub'} 上是 v${u.latest}。点一下重新检查`; }
   chip.className = 'ver-chip' + (cls ? ' ' + cls : '');
   $('#verText').textContent = text;
   chip.title = title;
@@ -757,9 +820,9 @@ function renderVersion(st) {
     const manual = S.verManual;
     S.verSeen = u.time;
     S.verManual = false;
-    if (u.newer) toast('warn', `发现新版本 v${u.latest}`, '点左上角的版本号打开下载页。', 8000);
+    if (u.newer) toast('warn', `发现新版本 v${u.latest}`, u.canInstall ? '点左上角的版本号即可自动更新。' : '点左上角的版本号打开下载页。', 8000);
     else if (manual && u.error) toast('err', '检查新版本失败', u.error, 6500);
-    else if (manual) toast('ok', '已是最新版本', `当前 ${cur}，GitHub 上是 v${u.latest}。`);
+    else if (manual) toast('ok', '已是最新版本', `当前 ${cur}，${u.sourceName || 'GitHub'} 上是 v${u.latest}。`);
   }
 }
 
@@ -767,10 +830,70 @@ async function onVersionClick() {
   const u = (S.state && S.state.appUpdate) || {};
   if (u.checking) return;
   try {
-    if (u.newer) { await api('/api/open', { what: 'release' }); return; }
+    if (u.newer) { openUpdate(); return; }
     S.verManual = true;
     onState(await api('/api/app_update', {}));
   } catch (e) { fail(e); }
+}
+
+/* ------------------------------------------------------------------ 工具自动更新 */
+function openUpdate() {
+  const u = (S.state && S.state.appUpdate) || {};
+  $('#updTitle').textContent = `更新到 v${u.latest}？`;
+  const mb = u.size ? `（约 ${(u.size / 1048576).toFixed(0)} MB）` : '';
+  $('#updText').textContent = u.canInstall
+    ? `当前 v${u.current}。会从 ${u.sourceName || 'GitHub'} 下载新版本${mb}，校验通过后自动替换并重新打开工具，替换方案和设置都会保留。`
+    : `当前 v${u.current}。${u.installWhy || '没法自动更新'}，请打开更新页面手动下载。`;
+  $('#updNotes').hidden = !u.notes;
+  $('#updNotes').textContent = u.notes || '';
+  $('#updGo').hidden = !u.canInstall;
+  $('#updActions').hidden = false;
+  $('#updOverlay').hidden = false;
+}
+function closeUpdate() { if (!S.updating) $('#updOverlay').hidden = true; }
+async function doInstall() {
+  $('#updOverlay').hidden = true;
+  try { onState(await api('/api/app_update/install', {})); } catch (e) { fail(e); }
+}
+function renderWhatsNew(st) {
+  const w = st.whatsNew;
+  if (!w || S.newsShown || S.updating) return;
+  S.newsShown = true;
+  $('#newsTitle').textContent = `已更新到 v${w.to}`;
+  $('#newsSub').textContent = w.from ? `从 v${w.from} 升级，这次更新了这些内容：` : '这次更新了这些内容：';
+  const list = $('#newsList');
+  list.innerHTML = '';
+  for (const n of w.notes || []) {
+    const item = document.createElement('div');
+    item.className = 'news-item';
+    const h = document.createElement('h3');
+    h.textContent = `v${n.version}`;
+    if (n.published) {
+      const d = document.createElement('small');
+      d.textContent = String(n.published).slice(0, 10);
+      h.appendChild(d);
+    }
+    const pre = document.createElement('pre');
+    pre.className = 'upd-notes';
+    pre.textContent = n.notes;
+    item.append(h, pre);
+    list.appendChild(item);
+  }
+  $('#newsOverlay').hidden = false;
+  $('#newsOk').focus();
+}
+async function closeWhatsNew() {
+  $('#newsOverlay').hidden = true;
+  try { onState(await api('/api/whats_new/ack', {})); } catch (e) { /* 只是不再弹出，失败无所谓 */ }
+}
+
+function showRestarting(ver) {
+  S.updating = { from: S.state.app.version, to: ver, t: Date.now() };
+  $('#updTitle').textContent = `已更新到 v${ver}`;
+  $('#updText').textContent = '正在重新打开工具，几秒后这个窗口会自动刷新…';
+  $('#updNotes').hidden = true;
+  $('#updActions').hidden = true;
+  $('#updOverlay').hidden = false;
 }
 
 async function doCheck() {
@@ -983,9 +1106,29 @@ function bind() {
   });
   $('#bannerApply').addEventListener('click', doApply);
   $('#btnRevert').addEventListener('click', openConfirm);
+  $('#newsOk').addEventListener('click', closeWhatsNew);
+  $('#updLater').addEventListener('click', closeUpdate);
+  $('#updPage').addEventListener('click', () => { closeUpdate(); api('/api/open', { what: 'release' }).catch(fail); });
+  $('#updGo').addEventListener('click', doInstall);
   $('#confirmNo').addEventListener('click', closeConfirm);
   $('#confirmYes').addEventListener('click', doRevert);
   $('#btnCardArt').addEventListener('click', openCards);
+  $('#btnCardStyle').addEventListener('click', openStyles);
+  $('#styleCancel').addEventListener('click', closeStyles);
+  $('#styleSave').addEventListener('click', saveStyles);
+  $('#styleClear').addEventListener('click', () => { S.styleSel = {}; renderStyles(); });
+  $('#styleSearch').addEventListener('input', renderStyles);
+  $('#styleOnlySel').addEventListener('change', renderStyles);
+  $('#styleList').addEventListener('click', (e) => {
+    const b = e.target.closest('.style-opt');
+    if (!b || b.disabled) return;
+    const card = b.dataset.card, sid = Number(b.dataset.sid);
+    if (sid) S.styleSel[card] = sid; else delete S.styleSel[card];
+    const row = b.closest('.style-card');
+    row.querySelectorAll('.style-opt').forEach((x) => x.classList.toggle('on', x === b));
+    row.classList.toggle('on', !!sid);
+    $('#styleCount').textContent = `已选 ${Object.keys(S.styleSel).length} 张 / 共 ${(S.styleCards || []).length} 张有风格`;
+  });
   $('#cardCancel').addEventListener('click', closeCards);
   $('#cardSave').addEventListener('click', saveCards);
   $('#cardClear').addEventListener('click', () => { S.cardSel = new Set(); renderCards(); });
@@ -1023,6 +1166,9 @@ function bind() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (!$('#cardOverlay').hidden) closeCards();
+      else if (!$('#styleOverlay').hidden) closeStyles();
+      else if (!$('#newsOverlay').hidden) closeWhatsNew();
+      else if (!$('#updOverlay').hidden) closeUpdate();
       else if (!$('#confirmOverlay').hidden) closeConfirm();
       else if (!$('#dirOverlay').hidden) closeDir();
       else if (!$('#logDrawer').hidden) toggleLog(false);
