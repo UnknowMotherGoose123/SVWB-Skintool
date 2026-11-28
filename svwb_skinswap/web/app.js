@@ -779,13 +779,20 @@ function renderStyles() {
   const only = $('#styleOnlySel').checked;
   const all = S.styleCards || [];
   const list = all.filter((c) => (!q || c.name.includes(q) || String(c.id).includes(q)) && (!only || S.styleSel[c.id]));
+  const darkTip = '游戏里这个风格另有带暗金框的版本（两者插画相同）。卡框要在游戏里真正拥有并装备才会显示，本工具只能换插画，卡框保持原样。';
   $('#styleList').innerHTML = list.length ? list.map((c) => {
     const cur = Number(S.styleSel[c.id] || 0);
-    const opt = (sid, res, name, ok) => `<button type="button" class="style-opt${cur === sid ? ' on' : ''}" data-card="${c.id}" data-sid="${sid}"${ok ? '' : ' disabled title="这个风格的卡面还没下载"'}>
-        <img src="/img/cardtex/${res}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><span>${esc(name)}</span></button>`;
+    const opt = (s) => {
+      const on = s ? (s.sids || [s.sid]).includes(cur) : !cur;
+      const tip = s && !s.downloaded ? '这个风格的卡面还没下载' : s && s.darkGold ? darkTip : '';
+      return `<button type="button" class="style-opt${on ? ' on' : ''}" data-card="${c.id}" data-sid="${s ? s.sid : 0}"${s && !s.downloaded ? ' disabled' : ''}${tip ? ` title="${esc(tip)}"` : ''}>
+        <img src="/img/cardtex/${s ? s.tex : c.origTex}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
+        ${s && s.darkGold ? '<i class="gold-tag">暗金框</i>' : ''}<span>${esc(s ? s.name : '原版')}</span></button>`;
+    };
+    const also = (c.also || []).length ? `<em>同时换：${esc(c.also.join('、'))}</em>` : '';
     return `<div class="style-card${cur ? ' on' : ''}">
-      <div class="nm">${esc(c.name)}<small>#${c.id}</small></div>
-      <div class="style-opts">${opt(0, c.orig, '原版', true)}${c.styles.map((s) => opt(s.sid, s.res, s.name, s.downloaded)).join('')}</div>
+      <div class="nm">${esc(c.name)}<small>#${c.id}</small>${also}</div>
+      <div class="style-opts">${opt(null)}${c.styles.map(opt).join('')}</div>
     </div>`;
   }).join('') : `<div class="plan-empty">${only ? '还没有选任何风格' : '没有找到这张卡'}</div>`;
   $('#styleCount').textContent = `已选 ${Object.keys(S.styleSel).length} 张 / 共 ${all.length} 张有风格`;

@@ -1,4 +1,5 @@
 """MasterMemory (Cysharp) container used for Master/mastermemory.bytes."""
+import copy
 import struct
 
 import lz4.block
@@ -34,16 +35,22 @@ class MasterMemory:
         self.header = up.unpack()          # {table: [offset, length]} (ordered)
         self.base = up.tell()
         self.replaced = {}
+        self.changed = {}                  # set_table 改过的表（已解码的行），后面再读这张表时读到的是改过的
 
     def raw_table(self, name):
         off, ln = self.header[name]
         return self.data[self.base + off:self.base + off + ln]
 
     def table(self, name):
+        """读表。被 set_table 改过的表返回改过的内容（深拷贝），这样几步改写可以接力改同一张表，
+        不会后一步从原始数据重读、把前一步的改动覆盖掉（例如卡牌风格和卡面异画都改 CardMaster）。"""
+        if name in self.changed:
+            return copy.deepcopy(self.changed[name])
         return msgpack.unpackb(self.raw_table(name), raw=False, strict_map_key=False, ext_hook=_ext_hook)
 
     def set_table(self, name, rows, high=False):
         self.replaced[name] = _pack_lz4block(rows, high=high)
+        self.changed[name] = rows
 
     def build(self) -> bytes:
         names = list(self.header.keys())

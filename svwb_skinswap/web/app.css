@@ -538,3 +538,5 @@ img { user-select: none; -webkit-user-drag: none; }
 .style-opt.on { border-color: var(--gold); color: var(--gold-hi); }
 .style-opt.on::after { content: '✓'; position: absolute; top: 4px; right: 4px; width: 18px; height: 18px; border-radius: 50%; background: var(--gold); color: #1a1406; font-size: 12px; font-weight: 800; display: grid; place-items: center; }
 .style-opt:disabled { opacity: .4; cursor: not-allowed; }
+.style-opt .gold-tag { position: absolute; left: 4px; top: 4px; padding: 1px 6px; border-radius: 6px; font-size: 10.5px; font-style: normal; font-weight: 700; color: #f6d58a; background: linear-gradient(180deg, #3b2c10, #1d1607); border: 1px solid #b98a2e; box-shadow: 0 1px 4px rgba(0, 0, 0, .5); }
+.style-card .nm em { display: block; margin-top: 4px; font-size: 11px; font-style: normal; font-weight: 500; color: var(--text3); line-height: 1.4; }

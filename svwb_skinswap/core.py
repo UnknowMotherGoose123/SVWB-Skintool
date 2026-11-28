@@ -157,7 +157,8 @@ FRAME_PARTS = ('battle_ui', 'evo_point')
 #   3：模型自带的进化时间轴/特效改为并进模型主文件（旧版单独塞进包里，游戏找不到）
 #   4：并进来的对象补进模型包的预加载表（v2.1.3 漏了，游戏里时间轴建不起来）
 #   5：图片 Sprite 区域/网格跟着来源换；放不下先降分辨率（旧版降颜色精度，卡面出色块）
-APPLY_LOGIC = 5
+#   6：卡牌风格和卡面异画同时选时，风格的改动被异画那步覆盖（v2.2.0 的 bug，只比主数据）
+APPLY_LOGIC = 6
 MERGE_LOGIC = 4
 IMAGE_LOGIC = 5
 
@@ -624,7 +625,8 @@ class SkinSwapper:
         来源模型带进化时间轴/特效的组合一定要重做；其它组合只有主数据的改法变了，只比主数据。
         结果按状态缓存（界面会频繁查询）。"""
         applied = self.state.get('applied') or []
-        if not applied or self.state.get('logic') == APPLY_LOGIC:
+        has_cards = self.state.get('card_art') or self.state.get('card_style')
+        if not (applied or has_cards) or self.state.get('logic') == APPLY_LOGIC:
             return False
         rows = self._rows()
         mrow = rows.get(MASTER_NAME)
@@ -1385,7 +1387,13 @@ class SkinSwapper:
         return out
 
     def card_style_list(self):
-        """有卡牌风格的卡：[{id: 普通卡 ID, name, orig: 原卡面资源, styles: [{sid, name, res, downloaded}]}]。"""
+        """有卡牌风格的卡：[{id: 普通卡 ID, name, also: [一起换的同组卡名], origTex: 原卡面贴图,
+        styles: [{sid, sids, name, tex, darkGold, downloaded}]}]。
+        CardStyleResource 列：[0]StyleId [1]CardId [2]CardResourceId [3]CardTextId [4]FrameId [5]StyleEffectId。
+        - 同一张卡有两个风格插画相同、只是 FrameId 不同（101 = 暗金框）：合并成一个选项，标上 darkGold。
+          卡框由服务器上“你装备的风格”决定，本工具只能换插画，所以两个选项效果一样。
+        - 激奏/纹章等和原卡共用同一组风格的卡：并进原卡那一条（选风格时本来就一起换）。
+        - 卡面资源不一定有自己的贴图（激奏版就借原卡的），贴图 ID 查 CardResourceMaster 第 3 列。"""
         rows = self._rows()
         mrow = rows.get(MASTER_NAME)
         data = self._read_orig(mrow) if mrow else None
@@ -1394,27 +1402,56 @@ class SkinSwapper:
         mm = MasterMemory(data)
         cm = {r[0]: r for r in mm.table('CardMaster')}
         lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        crm = {r[0]: r for r in mm.table('CardResourceMaster')}
+
+        def tex(res):
+            r = crm.get(res)
+            return r[2] if r and r[2] else res
+
+        def ok(t):
+            n = f'Assets/_Wizard2Resources/Card/Textures/{t}'
+            return n in rows and self._file_ok(rows[n])
+
         groups = {}
         for r in mm.table('CardStyleResource'):
             groups.setdefault(r[0], []).append(r)
         cards = {}
         for sid, rs in groups.items():
-            # 这个风格对应的“主卡”：普通卡（FoilType 0、1 开头），一个风格可能同时覆盖原卡和它的激奏/纹章版
             for r in rs:
                 c = cm.get(r[1])
-                if not c or c[5] != 0 or str(c[0])[0] != '1':
+                if not c or c[5] != 0 or str(c[0])[0] != '1':   # 只列普通卡（FoilType 0、1 开头）
                     continue
-                res = r[2]
-                n = f'Card/Materials/{res}_M'
-                ok = n in rows and self._file_ok(rows[n])
-                ent = cards.setdefault(c[0], {'id': c[0], 'name': lab.get(f'CN_{c[0]}') or str(c[0]), 'orig': c[2],
-                                              'styles': []})
-                ent['styles'].append({'sid': sid, 'name': lab.get(f'CN_{sid}') or '', 'res': res, 'downloaded': ok})
-        out = sorted(cards.values(), key=lambda e: e['id'])
-        for e in out:
-            e['styles'].sort(key=lambda x: x['sid'])
-            for i, st in enumerate(e['styles']):
-                st['name'] = st['name'] or (f'风格 {i + 1}' if len(e['styles']) > 1 else '风格')
+                ent = cards.setdefault(c[0], {'id': c[0], 'name': lab.get(f'CN_{c[0]}') or str(c[0]),
+                                              'origTex': tex(c[2]), 'raw': []})
+                ent['raw'].append((sid, tex(r[2]), r[4] or 0))
+        # 同一组风格的卡并成一条（编号最小的那张为主）
+        merged = {}
+        for cid in sorted(cards):
+            e = cards[cid]
+            key = tuple(sorted({s for s, _, _ in e['raw']}))
+            if key in merged:
+                merged[key]['also'].append(e['name'])
+                continue
+            e['also'] = []
+            merged[key] = e
+        out = []
+        for e in sorted(merged.values(), key=lambda x: x['id']):
+            by_tex = {}
+            for sid, t, frame in sorted(e.pop('raw')):
+                st = by_tex.get(t)
+                if st is None:
+                    st = by_tex[t] = {'sid': sid, 'sids': [], 'name': lab.get(f'CN_{sid}') or '', 'tex': t,
+                                      'darkGold': False, 'downloaded': ok(t)}
+                st['sids'].append(sid)
+                if frame:
+                    st['darkGold'] = True
+            styles = sorted(by_tex.values(), key=lambda x: min(x['sids']))
+            for st in styles:
+                st['sid'] = min(st['sids'])          # 存进配置的是不带暗金框的那个（插画一样）
+            for i, st in enumerate(styles):
+                st['name'] = st['name'] or (f'风格 {i + 1}' if len(styles) > 1 else '风格')
+            e['styles'] = styles
+            out.append(e)
         return out
 
     def _rewrite_card_styles(self, mm):
@@ -1556,7 +1593,7 @@ class SkinSwapper:
         if self.card_art and any(st['state'] in ('orig', 'partial') for st in hotfix.status(self.data_dir)):
             return True, '游戏更新了代码文件，卡面异画需要重新替换一次'
         if self.logic_stale():
-            return True, '工具更新了替换方式（卡面画质/进化动作特效/战斗边框/立绘位置），需要重新替换一次'
+            return True, '工具更新了替换方式（修复了卡牌风格不生效等问题），需要重新替换一次'
         for h, rec in self.state.get('files', {}).items():
             p = self._path(h)
             try:
