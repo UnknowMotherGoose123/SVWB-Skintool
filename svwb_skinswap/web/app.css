@@ -164,6 +164,10 @@ img { user-select: none; -webkit-user-drag: none; }
 .switch input:checked + .switch-track .switch-thumb { transform: translateX(16px); background: #fff; }
 .switch input:focus-visible + .switch-track { outline: 2px solid var(--violet-hi); outline-offset: 2px; }
 .switch-label { font-size: 13px; white-space: nowrap; }
+.switch.is-disabled { opacity: .45; cursor: not-allowed; }
+.switch.is-disabled:hover { background: none; color: var(--text2); }
+.switch-fps input:checked + .switch-track { background: linear-gradient(90deg, var(--gold-lo), var(--gold)); }
+.switch-fps input:checked ~ .switch-label { color: var(--gold-hi); }
 
 /* ============================== 横幅 ============================== */
 .banner { flex: none; display: flex; align-items: center; gap: 10px; padding: 10px 20px; font-size: 13px; border-bottom: 1px solid var(--line); }
@@ -466,6 +470,7 @@ img { user-select: none; -webkit-user-drag: none; }
 @media (max-width: 1280px) {
   .main { grid-template-columns: minmax(0, 1fr) 372px; gap: 14px; padding: 14px 16px 16px; }
   .switch-label { display: none; }
+  .switch-fps .switch-label { display: inline; }
   .search { width: 210px; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; }
   .cchip { height: 36px; padding: 0 11px 0 8px; gap: 6px; }

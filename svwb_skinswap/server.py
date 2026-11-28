@@ -20,12 +20,12 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import updates
+from . import fps, updates
 from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, swap_list, swap_record, PART_KEYS
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗 WB 主战者换皮'
-VERSION = '2.1.5'
+VERSION = '2.2.0'
 PREFERRED_PORT = 47321
 CLS_RANK = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 99: 8, 0: 9}
 # 显式指定 MIME，避免 Windows 注册表把 .js/.css 映射错导致页面加载失败
@@ -114,6 +114,7 @@ class Backend:
         self.quit_event = threading.Event()
         self.app_update = None      # 工具新版本检查结果
         self.app_update_checking = False
+        self.fps = None             # 120 帧补丁状态（读游戏文件，只在需要时刷新）
         threading.Thread(target=self._watch_game, daemon=True).start()
         if not demo:
             t = threading.Timer(3.0, lambda: self.check_app_update(auto=True))
@@ -161,6 +162,7 @@ class Backend:
                         self.log('游戏已退出', 'info')
             if exited:
                 self.refresh_meta()
+                self.keep_fps()
             self.quit_event.wait(4)
 
     # ------------------------------------------------------------ state
@@ -198,6 +200,7 @@ class Backend:
                 'health': dict(self.health) if self.health else None,
                 'meta': dict(self.meta_info) if self.meta_info else None,
                 'appUpdate': dict(self.app_update or {}, checking=self.app_update_checking, current=VERSION),
+                'fps': dict(self.fps, want=self.cfg.get('fps120')) if self.fps else None,
             }
 
     @staticmethod
@@ -268,6 +271,8 @@ class Backend:
             self.loading = True
 
         def run():
+            if sw is self.sw:
+                self.keep_fps(allow=auto_check)      # 先于自动重新替换，免得两边同时写 View.bytes
             try:
                 skins = sw.catalogue()
                 skins.sort(key=lambda s: (CLS_RANK.get(s['cls'], 10), s['order'], int(s['id'])))
@@ -600,6 +605,92 @@ class Backend:
         self.log(summary, 'ok')
         return summary, {'changed': total, 'labels': 0, 'skipped': 0, 'failed': 0}
 
+    # ------------------------------------------------------------ 120 帧
+    def refresh_fps(self):
+        """重新读热更新代码的帧率状态（几份副本 × 2 个文件，零点几秒；载入目录、切换、游戏退出时调用）。"""
+        g = self.cfg.get('game_dir') or ''
+        info = None
+        if g and not self.demo:
+            try:
+                st = fps.status(g)
+                info = {'state': st['state'], 'version': st['version'], 'error': st['error'],
+                        'canOn': st['can_on'], 'canOff': st['can_off']}
+            except Exception as ex:
+                info = {'state': 'unknown', 'version': '', 'error': str(ex), 'canOn': False, 'canOff': False}
+            info['hz'] = fps.refresh_rate()
+        with self.lock:
+            self.fps = info
+            if info and self.cfg.get('fps120') is None and info['state'] in ('120', '60'):
+                # 第一次见到时以游戏文件为准（之前可能用独立的帧率工具开过）
+                self.cfg['fps120'] = info['state'] == '120'
+                self._save_cfg()
+        return info
+
+    def keep_fps(self, allow=True):
+        """开关开着，但游戏下载新的热更新代码时把补丁盖掉了：自动重新开启（游戏下次启动才加载新代码）。"""
+        try:
+            info = self.refresh_fps()
+        except Exception as ex:
+            self.log(f'读取帧率状态失败：{ex}', 'debug')
+            return
+        if not info or not self.cfg.get('fps120') or info['state'] == '120':
+            return
+        if not info['canOn']:
+            self.log(f'120 帧补丁被游戏更新覆盖了，但这一版游戏代码认不出来，暂时开不了（{info["error"] or "格式变了"}）', 'warn')
+            return
+        if not allow or not self.cfg.get('auto_rescan', True):
+            self.log('游戏更新覆盖了 120 帧补丁，打开顶栏的「120 帧」开关即可重新开启', 'warn')
+            return
+        if self.running or fps.game_running(self.cfg.get('game_dir')):
+            self.log('游戏更新覆盖了 120 帧补丁，退出游戏后会自动重新开启', 'warn')
+            return
+        try:
+            self._fps_switch(True, auto=True)
+        except ApiError as ex:
+            self.log(str(ex), 'warn')
+
+    def set_fps(self, on):
+        g = self.cfg.get('game_dir') or ''
+        if self.demo:
+            raise ApiError('演示模式不能切换帧率')
+        if not g:
+            raise ApiError('请先选择影之诗的安装目录')
+        if self.running or fps.game_running(g):
+            raise ApiError('游戏正在运行，请先完全退出游戏再切换帧率', 409)
+        self._fps_switch(bool(on))
+        return self.state()
+
+    def _fps_switch(self, on, auto=False):
+        label = '开启 120 帧' if on else '恢复原版 60 帧'
+        with self.lock:
+            if self.task:
+                raise ApiError('正在执行：' + self.task['label'] + '，请稍候', 409)
+            # 占住任务位，免得和“一键替换”（卡面异画也改 View.bytes）同时写文件
+            self.task = {'kind': 'fps', 'label': label, 'done': 0, 'total': 0, 'text': '', 'started': time.time()}
+        lines = []
+        try:
+            (fps.enable_120 if on else fps.restore_60)(self.cfg.get('game_dir'), log=lines.append)
+        except Exception as ex:
+            for x in lines:
+                self.log(x, 'debug')
+            self.log(f'{label}失败：{ex}', 'error')
+            self.log(traceback.format_exc(), 'debug')
+            raise ApiError(f'{label}失败：{ex}', 500)
+        finally:
+            with self.lock:
+                self.task = None
+            self.refresh_fps()
+        for x in lines:
+            self.log(x, 'debug')
+        with self.lock:
+            self.cfg['fps120'] = on
+            self._save_cfg()
+        if on:
+            self.log(('游戏更新覆盖了 120 帧补丁，已自动重新开启' if auto else '已开启 120 帧')
+                     + '。重新打开游戏，在游戏设置里把「帧率」选成 120 即可', 'ok')
+        else:
+            self.log('已恢复原版 60 帧，重新打开游戏生效（游戏设置里的帧率回到 60 / 30 两档）', 'ok')
+
     # ------------------------------------------------------------ 工具新版本
     def check_app_update(self, auto=False):
         """后台对比 GitHub 上的版本（启动时自动查一次；界面上点版本号可以再查）。"""
@@ -767,6 +858,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.browse())
             if path == '/api/plan':
                 return self._json(b.set_plan(body.get('plan')))
+            if path == '/api/fps':
+                return self._json(b.set_fps(bool(body.get('on'))))
             if path == '/api/options':
                 return self._json(b.set_options(body))
             if path == '/api/card_art':
@@ -929,6 +1022,11 @@ def selftest(args):
             lines.append(f'cardart={len(cards)} first={cards[0]["id"]} foil={cm[cards[0]["id"]][5]} '
                          f'map={mp.get(cards[0]["id"])} fits={fit_size("master", mout, mrow["l"]) is not None} '
                          f'code={[s["state"] for s in hotfix.status(sw.data_dir)]}')
+        try:
+            st = fps.status(game)
+            lines.append(f'fps={st["state"]} ver={st["version"]} copies={[c["state"] for c in st["copies"]]}')
+        except Exception as ex:
+            lines.append(f'fps=error {ex}')
         # 视频重编码：游戏里找一个 USM，解码几帧再编码成 VP9
         from . import usm
         import av

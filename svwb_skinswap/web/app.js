@@ -116,6 +116,7 @@ function onState(st) {
   renderBanners(st);
   const auto = $('#autoRescan');
   if (document.activeElement !== auto) auto.checked = !!st.options.autoRescan;
+  renderFps(st);
 
   if (st.skins.ver !== S.skinsVer && !st.skins.loading) loadSkins(st.skins.ver);
   if (st.skins.loading && !S.skins.length) renderSkeleton();
@@ -639,6 +640,48 @@ function renderTask(task) {
   $('#taskText').textContent = task.text ? base(task.text) : '';
 }
 
+/* ------------------------------------------------------------------ 120 帧 */
+function renderFps(st) {
+  const f = st.fps, box = $('#fpsSwitch'), inp = $('#fps120');
+  box.hidden = !f;                 // 演示模式 / 还没选游戏目录
+  if (!f || S.fpsBusy) return;
+  const on = f.state === '120';
+  inp.checked = on;
+  const running = !!st.game.running;
+  inp.disabled = running || !!st.task || !(on ? f.canOff : f.canOn);
+  box.classList.toggle('is-disabled', inp.disabled);
+  const tip = [];
+  if (f.state === 'unknown') tip.push(`这一版游戏代码认不出来，暂时开不了 120 帧（${f.error || '游戏可能更新了'}）`);
+  else if (on) tip.push('已开启 120 帧：在游戏设置里把「帧率」选成 120 即可', '关掉开关恢复原版 60 帧');
+  else tip.push('开启后游戏设置里的「帧率」选项变成 120 / 60（原版是 60 / 30）');
+  if (f.want && !on && f.state !== 'unknown') tip.push('游戏更新把 120 帧补丁覆盖了，打开开关即可重新开启');
+  if (running) tip.push('游戏正在运行，退出游戏后才能切换');
+  if (f.hz && f.hz < 120) tip.push(`注意：显示器现在是 ${f.hz}Hz，要 120Hz 以上才看得出区别`);
+  if (f.version) tip.push(`游戏代码版本 ${f.version}`);
+  box.title = tip.join('\n');
+}
+
+async function onFpsToggle(e) {
+  const on = e.target.checked;
+  S.fpsBusy = true;
+  e.target.disabled = true;
+  let st = null;
+  try {
+    st = await api('/api/fps', { on });
+  } catch (err) {
+    e.target.checked = !on;
+    fail(err);
+  }
+  S.fpsBusy = false;
+  if (st) {
+    onState(st);
+    const hz = st.fps && st.fps.hz;
+    if (on) toast('ok', '已开启 120 帧', '重新打开游戏，在游戏设置里把「帧率」选成 120。'
+      + (hz && hz < 120 ? `你的显示器现在是 ${hz}Hz，要 120Hz 以上才看得出区别。` : ''), 7000);
+    else toast('ok', '已恢复原版 60 帧', '重新打开游戏生效，帧率选项回到 60 / 30。', 5000);
+  } else if (S.state) renderFps(S.state);
+}
+
 async function doApply() {
   const st = S.state;
   if (!st) return;
@@ -956,6 +999,7 @@ function bind() {
   });
   $('#btnCheck').addEventListener('click', doCheck);
   $('#verChip').addEventListener('click', onVersionClick);
+  $('#fps120').addEventListener('change', onFpsToggle);
   $('#autoRescan').addEventListener('change', async (e) => {
     const on = e.target.checked;
     try {
