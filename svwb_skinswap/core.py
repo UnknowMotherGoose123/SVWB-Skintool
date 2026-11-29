@@ -69,6 +69,8 @@ HOME_ASSET = re.compile(r'^(Prefabs/UI/HomeIllustration/|UI/Home/utx_pict_Illust
                         r'UI/ArtCollection/Textures/BG/bg_artcollection_home_illustration_|sound/Windows/d/[^/]+/dx_home_|'
                         r'sound/Windows/f/(bg_oneshot_home|bg_oneshot_home02|bg_loop_home)_)')
 HOME_LABEL = ('HomeIllustMessageText_', 'HomeIllustrationName_')   # 主页台词、主页插画名字：归「主页插画」部分
+HOME_PREFAB = 'Prefabs/UI/HomeIllustration/hi_'
+HOME_BANK = re.compile(r'^sound/Windows/d/[^/]+/dx_home_(\d+)\.pck$')    # 主页插画语音包（游戏按插画 ID 加载）
 
 CATEGORIES = [
     ('home', '主页插画', HOME_ASSET),                 # 放最前：主页的图/语音/音效不算进其它分类
@@ -181,7 +183,8 @@ FRAME_PARTS = ('battle_ui', 'evo_point')
 #   4：并进来的对象补进模型包的预加载表（v2.1.3 漏了，游戏里时间轴建不起来）
 #   5：图片 Sprite 区域/网格跟着来源换；放不下先降分辨率（旧版降颜色精度，卡面出色块）
 #   6：卡牌风格和卡面异画同时选时，风格的改动被异画那步覆盖（v2.2.0 的 bug，只比主数据）
-APPLY_LOGIC = 6
+#   7：主页插画原本没有语音时借用来源插画的语音包（主数据加映射行，只比主数据）
+APPLY_LOGIC = 7
 MERGE_LOGIC = 4
 IMAGE_LOGIC = 5
 
@@ -398,7 +401,8 @@ def bundle_cabs(data: bytes):
     return [k for k in env.file.files.keys() if k.upper().startswith('CAB-') and '.' not in k]
 
 
-def rewrite_bundle(data: bytes, b, a, cab_map) -> bytes:
+def rewrite_bundle(data: bytes, b, a, cab_map, keep_voice=False) -> bytes:
+    """keep_voice：台词/口型名保持来源的（主页插画借用来源插画的语音包时，事件名要和来源的语音包对得上）。"""
     env = UnityPy.load(data)
     f = env.file
     flags = (int(f.dataflags), int(getattr(f, '_block_info_flags', 3)))
@@ -416,10 +420,11 @@ def rewrite_bundle(data: bytes, b, a, cab_map) -> bytes:
             raw = obj.get_raw_data()
             name, script, rest = _split_textasset(raw)
             if name.startswith('dx_') and t.search(name):   # 口型/台词数据，代码按台词名查找
-                obj.set_raw_data(_join_textasset(rep(name, b, a), script, rest))
+                if not keep_voice:
+                    obj.set_raw_data(_join_textasset(rep(name, b, a), script, rest))
             elif name.endswith('.skel'):
                 new_script = script
-                if b'dx_' in new_script:
+                if b'dx_' in new_script and not keep_voice:
                     # Spine 骨骼里的口型事件名（游戏按“当前皮肤 ID”拼台词名）
                     new_script = rename_spine_strings(new_script, b, a)
                 if name == f'class_{b}.skel':
@@ -1001,13 +1006,22 @@ class SkinSwapper:
         written = {}
         code_rec = {}
         try:
-            if self.uses_foil_code() and MASTER_NAME in {n for n, _ in files.values()}:
-                # 卡面异画的人物动画按卡 ID 加载：改游戏代码让普通卡按主数据里的映射去找异画的动画
-                code_rec, bad = hotfix.apply(self.data_dir)
+            card_code = self.uses_foil_code()
+            home_voice = self.home_voice_map(swaps, rows)
+            if (card_code or home_voice) and MASTER_NAME in {n for n, _ in files.values()}:
+                # 卡面异画的人物动画按卡 ID 加载：改游戏代码让普通卡按主数据里的映射去找异画的动画；
+                # 主页插画的语音包按插画 ID 加载：同一张映射表，让没有语音的插画去加载来源插画的语音包
+                code_rec, bad = hotfix.apply(self.data_dir, card=card_code, home=bool(home_voice))
                 for p, why in bad:
-                    report.append(f'卡面异画：认不出游戏代码 {p}（{why}），这份没改，异画人物可能不显示')
+                    report.append(f'游戏代码：认不出 {p}（{why}），这份没改，卡面异画人物或主页插画语音可能不生效')
                 if code_rec:
-                    report.append(f'卡面异画：已修改游戏代码 {len(code_rec)} 份（让普通卡也加载异画的人物动画）')
+                    report.append(f'游戏代码：已修改 {len(code_rec)} 份'
+                                  f'（{"让普通卡也加载异画的人物动画" if card_code else ""}'
+                                  f'{"；" if card_code and home_voice else ""}'
+                                  f'{"让没有语音的主页插画加载来源插画的语音" if home_voice else ""}）')
+                if home_voice:
+                    report.append(f'主页插画：{len(home_voice)} 张原本没有语音（{"、".join(home_voice)}），'
+                                  f'已改成直接播放来源插画的语音和台词')
             for h, (name, enc) in files.items():
                 p, bp = self._path(h), self._backup_path(h)
                 if not os.path.exists(bp):
@@ -1123,12 +1137,13 @@ class SkinSwapper:
                     results[k] = (None, [f'跳过（原皮肤这项没下载）：{na}'], {'skipped': 1})
                     continue
                 emb = embeds.get((a, nb), [])
-                key = self._fit_key(a, b, nb, na, dst, data, cab_maps.get(a, {}), [d for _, d in emb])
+                kv = nb.startswith(HOME_PREFAB) and self.home_voice_borrow(a, b, rows)
+                key = self._fit_key(a, b, nb, na, dst, data, cab_maps.get(a, {}), [d for _, d in emb], kv)
                 hit = self._cache_get(key)
                 if hit is not None:
                     results[k] = hit
                     continue
-                args = (k, total, a, b, nb, na, data, dst, cab_maps, emb, progress, cancel)
+                args = (k, total, a, b, nb, na, data, dst, cab_maps, emb, progress, cancel, kv)
                 if data[:4] == b'CRID':
                     futures[k] = (key, video_pool.submit(self._fit_item, *args))
                 else:
@@ -1210,7 +1225,7 @@ class SkinSwapper:
                 progress(k, n, t)
         job['thread'].join()
 
-    def _fit_item(self, k, total, a, b, nb, na, data, dst, cab_maps, emb, progress, cancel=None):
+    def _fit_item(self, k, total, a, b, nb, na, data, dst, cab_maps, emb, progress, cancel=None, keep_voice=False):
         """处理一项资源，返回 (写入的明文 / None, 日志, 统计增量)。"""
         notes, add = [], {}
         try:
@@ -1247,7 +1262,9 @@ class SkinSwapper:
                     fitted = fit_size('bundle', rewrite_bundle(data, b, a, cab_maps.get(a, {})), dst['l'])
                 elif fitted is None and not is_image:
                     cm = cab_maps.get(a, {})
-                    out = rewrite_bundle(data, b, a, cm)
+                    out = rewrite_bundle(data, b, a, cm, keep_voice)
+                    if keep_voice:
+                        notes.append(f'{short(na)}：原插画没有语音，台词保持来源插画的，游戏会直接加载来源插画的语音包')
                     if emb:
                         # 模型自己的进化时间轴/特效：对象并进模型主文件，引用变成文件内引用
                         out = merge_cabs(out, [rewrite_bundle(d, b, a, cm) for _, d in emb])
@@ -1283,10 +1300,12 @@ class SkinSwapper:
     # ------------------------------------------------------------ 结果缓存
     # 同样的输入（来源文件、目标位置、改名映射、嵌入包、算法版本）得到同样的输出：
     # 再次点“一键替换”、换回之前的方案、启动时自动重新替换，都直接用缓存，不再重新编码
-    def _fit_key(self, a, b, nb, na, dst, data, cab_map, emb):
+    def _fit_key(self, a, b, nb, na, dst, data, cab_map, emb, keep_voice=False):
         h = hashlib.sha1()
         for part in (FIT_CACHE_VER, a, b, nb, na, dst['h'], dst['l'], sorted(cab_map.items())):
             h.update(repr(part).encode('utf-8') + b'\0')
+        if keep_voice:
+            h.update(b'keep_voice\0')
         h.update(hashlib.sha1(data).digest())
         for e in emb:
             h.update(hashlib.sha1(e).digest())
@@ -1408,9 +1427,58 @@ class SkinSwapper:
         n_face = self._rewrite_card_faces(mm)
         n_style = self._rewrite_card_styles(mm)     # 先换风格，同一张卡也选了动态异画时以异画为准
         n_card = self._rewrite_cards(mm)
-        if not n and not n_evo and not n_tf and not n_card and not n_style and not n_face:
+        n_hv = self._rewrite_home_voice(mm, swaps)
+        if not n and not n_evo and not n_tf and not n_card and not n_style and not n_face and not n_hv:
             return mdata, 0, 0
-        return mm.build(), n, n_evo + n_tf + n_card + n_style + n_face
+        return mm.build(), n, n_evo + n_tf + n_card + n_style + n_face + n_hv
+
+    # ------------------------------------------------------------ 主页插画语音
+    # 游戏按“装备的插画 ID”加载语音包 dx_home_{ID}，台词名则来自插画 Spine 里的事件。
+    # 职业默认、活动等插画本身没有语音包，资源索引又不能新增文件，所以换成带语音的插画时：
+    # 插画里的台词名保持来源的，主数据 StarterCardIdMapper 加一行“原插画 → 来源插画”，
+    # 配合 hotfix.py 的补丁让游戏按映射后的 ID 加载语音包，就会直接用来源插画自己的语音包和台词文本。
+    def _home_banks(self, rows):
+        c = getattr(self, '_home_banks_cache', None)
+        if c and c[0] is rows:
+            return c[1]
+        ids = {m.group(1) for m in map(HOME_BANK.match, rows) if m}
+        self._home_banks_cache = (rows, ids)
+        return ids
+
+    def home_has_voice(self, hid, rows=None):
+        return str(hid) in self._home_banks(rows or self._rows())
+
+    def home_voice_borrow(self, a, b, rows=None):
+        """主页插画 a 显示成 b 时，要不要借用 b 的语音包：a 自己没有语音包、b 有。"""
+        rows = rows or self._rows()
+        banks = self._home_banks(rows)
+        a, b = str(a), str(b)
+        return (a.isdigit() and b.isdigit() and HOME_PREFAB + a in rows and HOME_PREFAB + b in rows
+                and a not in banks and b in banks)
+
+    def home_voice_map(self, swaps, rows=None):
+        """方案里要借用来源语音包的主页插画：{原插画 ID: 来源插画 ID}。"""
+        rows = rows or self._rows()
+        return {a: b for a, b, parts in swap_list(swaps) if wants(parts, 'home') and self.home_voice_borrow(a, b, rows)}
+
+    def _rewrite_home_voice(self, mm, swaps):
+        hv = self.home_voice_map(swaps)
+        if not hv:
+            return 0
+        mpt = mm.table('StarterCardIdMapper')
+        by = {r[0]: r for r in mpt}
+        n = 0
+        for a, b in hv.items():
+            a, b = int(a), int(b)
+            if a in by and by[a][1] == b:
+                continue
+            row = list(next(iter(by.values()))) if by else [0, 0]
+            row[0], row[1] = a, b
+            by[a] = row
+            n += 1
+        if n:
+            mm.set_table('StarterCardIdMapper', sorted(by.values(), key=lambda r: r[0]), high=True)
+        return n
 
     def card_art_list(self):
         """可以换成动态异画的卡：[{id: 普通卡 ID, hp: 高级异画卡 ID, name}]。"""
@@ -1447,6 +1515,7 @@ class SkinSwapper:
             hid = str(r[0])
             need = [n for n in rows if HOME_ASSET.search(n) and tok(hid).search(n) and not n.startswith('sound/')]
             out.append({'id': hid, 'name': lab.get(f'HomeIllustrationName_{hid}') or hid,
+                        'voice': self.home_has_voice(hid, rows),
                         'downloaded': bool(need) and all(self._file_ok(rows[n]) for n in need)})
         return out
 
@@ -1881,6 +1950,8 @@ class SkinSwapper:
             return True, '卡面互换设置有变化'
         if self.uses_foil_code() and any(st['state'] in ('orig', 'partial') for st in hotfix.status(self.data_dir)):
             return True, '游戏更新了代码文件，卡面异画需要重新替换一次'
+        if self.home_voice_map(want) and any(st['home'] == 'orig' for st in hotfix.status(self.data_dir)):
+            return True, '游戏更新了代码文件，主页插画的语音需要重新替换一次'
         if self.logic_stale():
             return True, '工具更新了替换方式（修复了卡牌风格不生效等问题），需要重新替换一次'
         for h, rec in self.state.get('files', {}).items():

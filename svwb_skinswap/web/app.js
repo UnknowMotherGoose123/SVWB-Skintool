@@ -882,7 +882,7 @@ function renderHomeBar(st) {
 
 async function openHomes() {
   S.homeSel = ((S.state && S.state.homeSwaps) || []).map((p) => ({ target: p.target, source: p.source }));
-  S.homePick = { a: '', b: '', slot: 'a' };
+  S.homePick = { a: [], b: '', slot: 'a' };
   $('#homeSearch').value = '';
   if (!S.homes) {
     try { S.homes = (await api('/api/homes')).homes; } catch (e) { fail(e); return; }
@@ -891,22 +891,30 @@ async function openHomes() {
   $('#homeSearch').focus();
 }
 
+function homeVoice(id) { const h = (S.homes || []).find((x) => x.id === String(id)); return !!(h && h.voice); }
 function renderHomes() {
   const pk = S.homePick;
-  for (const k of ['a', 'b']) {
-    const el = $(k === 'a' ? '#homeSlotA' : '#homeSlotB');
-    el.classList.toggle('active', pk.slot === k);
-    el.classList.toggle('filled', !!pk[k]);
-    el.querySelector('b').textContent = pk[k] ? homeName(pk[k]) : '点下面的插画';
-  }
-  $('#homeAdd').disabled = !pk.a || !pk.b || pk.a === pk.b;
-  $('#homePairs').innerHTML = S.homeSel.map((p, i) =>
-    `<span class="home-pair">${esc(homeName(p.target))} → ${esc(homeName(p.source))}<button type="button" data-del="${i}" title="移除">×</button></span>`).join('');
+  const slotA = $('#homeSlotA'), slotB = $('#homeSlotB');
+  slotA.classList.toggle('active', pk.slot === 'a');
+  slotA.classList.toggle('filled', pk.a.length > 0);
+  slotA.querySelector('b').textContent = !pk.a.length ? '点下面的插画（可多选）'
+    : pk.a.length === 1 ? homeName(pk.a[0]) : `已选 ${pk.a.length} 张`;
+  slotB.classList.toggle('active', pk.slot === 'b');
+  slotB.classList.toggle('filled', !!pk.b);
+  slotB.querySelector('b').textContent = pk.b ? homeName(pk.b) : '点下面的插画';
+  const ok = pk.a.filter((x) => x !== pk.b);
+  $('#homeAdd').disabled = !ok.length || !pk.b;
+  $('#homeAdd').textContent = ok.length > 1 && pk.b ? `加入 ${ok.length} 组` : '加入';
+  $('#homePairs').innerHTML = S.homeSel.map((p, i) => {
+    const borrow = !homeVoice(p.target) && homeVoice(p.source);
+    return `<span class="home-pair">${esc(homeName(p.target))} → ${esc(homeName(p.source))}${borrow ? '<em class="home-borrow" title="原插画没有语音，替换后直接播放来源插画的语音和台词">借用语音</em>' : ''}<button type="button" data-del="${i}" title="移除">×</button></span>`;
+  }).join('');
   const q = $('#homeSearch').value.trim();
   const all = S.homes || [];
   const list = all.filter((h) => !q || h.name.includes(q) || h.id.includes(q));
-  $('#homeGrid').innerHTML = list.length ? list.map((h) => `<button type="button" class="home-tile${pk.a === h.id ? ' is-a' : ''}${pk.b === h.id ? ' is-b' : ''}" data-id="${h.id}"${h.downloaded ? '' : ' disabled title="这张主页插画还没下载"'}>
-      <img src="/img/home/${h.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><span>${esc(h.name)}</span></button>`).join('')
+  const used = new Set(S.homeSel.map((p) => p.target));
+  $('#homeGrid').innerHTML = list.length ? list.map((h) => `<button type="button" class="home-tile${pk.a.includes(h.id) ? ' is-a' : ''}${pk.b === h.id ? ' is-b' : ''}" data-id="${h.id}"${h.downloaded ? '' : ' disabled title="这张主页插画还没下载"'}>
+      <img src="/img/home/${h.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${used.has(h.id) ? '<i class="face-mark">已换</i>' : ''}${h.voice ? '<i class="home-vo">语音</i>' : ''}<span>${esc(h.name)}</span></button>`).join('')
     : '<div class="plan-empty">没有找到这张插画</div>';
   $('#homeCount').textContent = `已选 ${S.homeSel.length} 组 / 共 ${all.length} 张`;
 }
@@ -1320,10 +1328,11 @@ function bind() {
   $('#homeSlotA').addEventListener('click', () => { S.homePick.slot = 'a'; renderHomes(); });
   $('#homeSlotB').addEventListener('click', () => { S.homePick.slot = 'b'; renderHomes(); });
   $('#homeAdd').addEventListener('click', () => {
-    const { a, b } = S.homePick;
-    if (!a || !b || a === b) return;
-    S.homeSel = S.homeSel.filter((p) => p.target !== a).concat([{ target: a, source: b }]);
-    S.homePick = { a: '', b: '', slot: 'a' };
+    const { b } = S.homePick;
+    const a = S.homePick.a.filter((x) => x !== b);
+    if (!a.length || !b) return;
+    S.homeSel = S.homeSel.filter((p) => !a.includes(p.target)).concat(a.map((t) => ({ target: t, source: b })));
+    S.homePick = { a: [], b: '', slot: 'a' };
     renderHomes();
     saveHomes();
   });
@@ -1337,9 +1346,13 @@ function bind() {
   $('#homeGrid').addEventListener('click', (e) => {
     const t = e.target.closest('.home-tile');
     if (!t || t.disabled) return;
-    const pk = S.homePick;
-    pk[pk.slot] = t.dataset.id;
-    if (pk.slot === 'a') pk.slot = 'b';
+    const pk = S.homePick, id = t.dataset.id;
+    if (pk.slot === 'a') {
+      // 「我装备的」可以多选：再点一次取消（随机主页时随机列表里的每张都要换）
+      pk.a = pk.a.includes(id) ? pk.a.filter((x) => x !== id) : pk.a.concat([id]);
+    } else {
+      pk.b = id;
+    }
     const top = $('#homeGrid').scrollTop;
     renderHomes();
     $('#homeGrid').scrollTop = top;

@@ -585,6 +585,10 @@ img { user-select: none; -webkit-user-drag: none; }
 .home-tile.is-a { border-color: var(--violet); }
 .home-tile.is-b { border-color: var(--gold); }
 .home-tile:disabled { opacity: .4; cursor: not-allowed; }
+.home-tile .face-mark { position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-style: normal; background: rgba(0, 0, 0, .65); color: var(--gold-hi); }
+.home-tile.is-a .face-mark, .home-tile.is-b .face-mark { display: none; }
+.home-tile .home-vo { position: absolute; top: 4px; right: 4px; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-style: normal; background: rgba(0, 0, 0, .65); color: var(--text2); }
+.home-pair .home-borrow { font-style: normal; font-size: 11px; padding: 0 5px; border-radius: 5px; background: rgba(255, 255, 255, .08); color: var(--text2); }
 .style-card .nm em { display: block; margin-top: 4px; font-size: 11px; font-style: normal; font-weight: 500; color: var(--text3); line-height: 1.4; }
 
 /* 卡面互换 */

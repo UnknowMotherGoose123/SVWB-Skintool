@@ -6,6 +6,10 @@ CardUtils.ConvertStarterFullArtToNormalFullArt：原逻辑只有初始卡组的�
 原版映射表里全是初始卡组的卡，所以主数据不加映射行时，行为和原版完全一样（补丁留着也无害）；
 主数据给普通卡加一行“普通卡 → 异画卡”后，手牌、场上、收藏、卡牌详情都会加载异画的人物动画。
 
+主页插画的语音包按“装备的插画 ID”加载（HomeView.SwitchSpine：LoadSoundBank("dx_home_" + ID)）。另一处补丁让这个 ID
+也先经过 ConvertStarterToCardIdInt：主数据给原本没有语音的插画加一行“原插画 → 来源插画”，就会加载来源插画的语音包。
+两组补丁分开判断、分开打（只用到其中一种时另一种不改）。
+
 热更新有多份副本（安装包自带 / 游戏下载后拷出的补丁目录），游戏按版本号选一份加载，所以每份都改。
 文件前 10 字节异或 0x5A，没有校验；只原地改一个方法体，长度不变，和帧率工具的补丁互不影响。
 """
@@ -76,6 +80,20 @@ class _Asm:
             if va <= rva < va + size:
                 return rptr + rva - va
         raise HotfixError('RVA %x 不在任何节里' % rva)
+
+    def user_string(self, idx):
+        """#US 堆里的字符串（ldstr 的操作数 0x70xxxxxx 的低 24 位）。"""
+        if '#US' not in self.streams:
+            return None
+        p = self.md + self.streams['#US'] + idx
+        b0 = self.raw[p]
+        if b0 & 0x80 == 0:
+            n, p = b0, p + 1
+        elif b0 & 0xC0 == 0x80:
+            n, p = ((b0 & 0x3F) << 8) | self.raw[p + 1], p + 2
+        else:
+            n, p = struct.unpack_from('>I', self.raw, p)[0] & 0x1FFFFFFF, p + 4
+        return bytes(self.raw[p:p + n - 1]).decode('utf-16le', 'replace') if n else ''
 
     def string(self, idx):
         base = self.md + self.streams['#Strings']
@@ -203,16 +221,72 @@ def _points(a):
     return out
 
 
+HOME_TYPE = ('Wizard2.View', 'HomeView')
+HOME_METHOD = 'SwitchSpine'
+HOME_BANK_FMT = 'dx_home_{0}'
+
+
+def _home_point(a, callee):
+    """主页插画语音包：HomeView.SwitchSpine 里 LoadSoundBank(string.Format("dx_home_{0}", specificId))。
+    把取 specificId 的 `ldloc.0; ldfld specificId`（6 字节）换成 `ldarg.2; call ConvertStarterToCardIdInt`（6 字节），
+    也就是按 StarterCardIdMapper 映射后的插画 ID 加载语音包（查不到原样返回，和原版一样）。
+    原插画没有语音包、来源插画有的时候，主数据加一行“原插画 → 来源插画”，就会直接加载来源插画的语音。
+    返回 (名字, 偏移, 原版字节或 None, 补丁字节, 当前字节)；认不出返回 None。"""
+    ms = a.methods_of(*HOME_TYPE)
+    rvas = [rva for row, (nm, rva) in ms.items() if nm == HOME_METHOD and rva]
+    if len(rvas) != 1:
+        return None
+    off, n = a.code(rvas[0])
+    body = bytes(a.raw[off:off + n])
+    new = b'\x04\x28' + struct.pack('<I', callee)
+    hits = []
+    for k in range(n - 16):
+        if body[k] != 0x72 or body[k + 4] != 0x70:
+            continue
+        if a.user_string(struct.unpack_from('<I', body, k + 1)[0] & 0xFFFFFF) != HOME_BANK_FMT:
+            continue
+        cur = body[k + 5:k + 11]
+        if body[k + 11] != 0x8C or body[k + 16] != 0x28:          # box int32; call String.Format
+            continue
+        if cur == new:
+            hits.append((off + k + 5, None, cur))
+        elif cur[:2] == b'\x06\x7b':
+            # 确认这个字段就是方法开头 ldarg.2 存进去的 specificId（ldloc.0; ldarg.2; stfld 同一字段）
+            if b'\x06\x04\x7d' + cur[2:] in body:
+                hits.append((off + k + 5, cur, cur))
+    if len(hits) != 1:
+        return None
+    o, orig, cur = hits[0]
+    return ('主页插画语音包', o, orig, new, cur)
+
+
+def _callee(a):
+    cal = [row for row, (nm, rva) in a.methods_of(TYPE_NS, TYPE_NAME).items() if nm == CALLEE]
+    return 0x06000000 | cal[0] if len(cal) == 1 else None
+
+
+def _state(pts):
+    done = [cur == new for _, _, _, new, cur in pts]
+    return 'patched' if all(done) else ('orig' if not any(done) else 'partial')
+
+
 def analyze(raw):
-    """返回 {'state': 'orig'|'patched'|'partial'|'unknown', 'points': [(偏移, 原版字节, 补丁字节)], 'why'}。"""
+    """返回 {'state': 卡面异画补丁 'orig'|'patched'|'partial'|'unknown', 'points': [(偏移, 原版字节, 补丁字节)], 'why',
+    'home': 主页语音补丁 'orig'|'patched'|'unknown', 'home_point': (偏移, 原版字节, 补丁字节) 或 None}。"""
     a = _Asm(_plain(raw))
+    out = {}
     try:
         pts = _points(a)
+        out.update(state=_state(pts), points=[(off, orig, new) for _, off, orig, new, _ in pts])
     except HotfixError as ex:
-        return {'state': 'unknown', 'why': str(ex)}
-    done = [cur == new for _, _, _, new, cur in pts]
-    state = 'patched' if all(done) else ('orig' if not any(done) else 'partial')
-    return {'state': state, 'points': [(off, orig, new) for _, off, orig, new, _ in pts]}
+        out.update(state='unknown', why=str(ex), points=[])
+    callee = _callee(a)
+    hp = _home_point(a, callee) if callee else None
+    if hp:
+        out.update(home=_state([hp]), home_point=(hp[1], hp[2], hp[3]))
+    else:
+        out.update(home='unknown', home_point=None)
+    return out
 
 
 def copies(data_dir):
@@ -249,21 +323,28 @@ def status(data_dir):
             with open(p, 'rb') as fp:
                 info = analyze(fp.read())
         except Exception as ex:
-            info = {'state': 'unknown', 'why': str(ex)}
+            info = {'state': 'unknown', 'why': str(ex), 'points': [], 'home': 'unknown', 'home_point': None}
         out.append({'path': p, **info})
     return out
 
 
-def apply(data_dir):
-    """给所有副本打补丁（已打过的点跳过）。
+def apply(data_dir, card=True, home=False):
+    """给所有副本打补丁（已打过的点跳过）。card：卡面异画那两处；home：主页插画语音包那一处。
     返回 (记录 {路径: [{'off', 'orig', 'new'}]}, 认不出的副本 [(路径, 原因)])。"""
     rec, bad = {}, []
     for st in status(data_dir):
         p = st['path']
-        if st['state'] == 'unknown':
-            bad.append((p, st.get('why', '')))
-            continue
-        todo = [(off, orig, new) for off, orig, new in st['points'] if orig is not None]
+        todo = []
+        if card:
+            if st['state'] == 'unknown':
+                bad.append((p, st.get('why', '')))
+            else:
+                todo += [(off, orig, new) for off, orig, new in st['points'] if orig is not None]
+        if home:
+            if st.get('home_point') is None:
+                bad.append((p, '找不到主页插画加载语音的那段代码（游戏代码可能更新了）'))
+            elif st['home_point'][1] is not None:
+                todo.append(st['home_point'])
         if todo:
             _write_at(p, [(off, new) for off, _, new in todo])
             rec[p] = [{'off': off, 'orig': orig.hex(), 'new': new.hex()} for off, orig, new in todo]
