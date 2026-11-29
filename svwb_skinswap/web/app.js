@@ -705,8 +705,9 @@ async function doApply() {
 function renderCardArt(st) {
   const sel = [...(st.cardArt || [])].sort(), done = [...(st.cardArtApplied || [])].sort();
   const sum = $('#cardArtSum');
+  const qSame = JSON.stringify((st.cardQuiet || []).filter((x) => sel.includes(x)).sort()) === JSON.stringify([...(st.cardQuietApplied || [])].sort());
   if (!sel.length && !done.length) sum.textContent = '把普通卡显示成带动画的高级异画';
-  else if (JSON.stringify(sel) === JSON.stringify(done)) sum.innerHTML = `<span class="on">${sel.length} 张已生效</span>`;
+  else if (JSON.stringify(sel) === JSON.stringify(done) && qSame) sum.innerHTML = `<span class="on">${sel.length} 张已生效</span>`;
   else if (!sel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原卡面';
   else sum.innerHTML = `<span class="on">已选 ${sel.length} 张</span> · 点「一键替换」生效`;
   $('#btnCardArt').disabled = !st.game.ok || !!st.task;
@@ -714,6 +715,7 @@ function renderCardArt(st) {
 
 async function openCards() {
   S.cardSel = new Set((S.state && S.state.cardArt) || []);
+  S.cardQuiet = new Set((S.state && S.state.cardQuiet) || []);
   $('#cardSearch').value = '';
   $('#cardOverlay').hidden = false;
   if (!S.cards) {
@@ -724,6 +726,9 @@ async function openCards() {
 }
 function closeCards() { $('#cardOverlay').hidden = true; }
 
+const QUIET_TIP = '打出这张卡时，异画专属的人物立绘登场演出。关掉后卡面异画照样显示，只是登场时放普通版的演出。'
+  + '注意：如果你本来就拥有这张卡的真异画版，它的入场立绘也会一起关掉。';
+
 function renderCards() {
   const q = $('#cardSearch').value.trim();
   const all = S.cards || [];
@@ -731,10 +736,12 @@ function renderCards() {
   $('#cardList').innerHTML = list.length ? list.map((c) => {
     const on = S.cardSel.has(c.id);
     const tip = c.downloaded ? '' : '这张卡的异画资源还没下载：先在游戏里打开一次这张卡的异画（商店/收藏），再回来勾选';
+    const quiet = S.cardQuiet.has(c.id);
     return `<label class="card-item${on ? ' on' : ''}${c.downloaded ? '' : ' off'}" title="${esc(tip)}">
       <input type="checkbox" data-id="${c.id}"${on ? ' checked' : ''}${c.downloaded ? '' : ' disabled'}>
       <img src="/img/card/${c.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
-      <span class="nm">${esc(c.name)}<small>#${c.id}</small></span>
+      <span class="nm">${esc(c.name)}<small>#${c.id}</small>
+        <button type="button" class="quiet-btn${quiet ? ' off' : ''}" data-quiet="${c.id}" title="${esc(QUIET_TIP)}">入场立绘：${quiet ? '关' : '开'}</button></span>
     </label>`;
   }).join('') : '<div class="plan-empty">没有找到这张卡</div>';
   $('#cardCount').textContent = `已选 ${S.cardSel.size} / ${all.length}`;
@@ -742,9 +749,12 @@ function renderCards() {
 
 async function saveCards() {
   try {
-    onState(await api('/api/card_art', { ids: [...S.cardSel] }));
+    const quiet = [...S.cardQuiet].filter((id) => S.cardSel.has(id));
+    onState(await api('/api/card_art', { ids: [...S.cardSel], quiet }));
     closeCards();
-    toast('ok', '已保存卡面设置', S.cardSel.size ? `${S.cardSel.size} 张卡会显示成动态异画。点「一键替换」生效。` : '点「一键替换」恢复原卡面。');
+    toast('ok', '已保存卡面设置', S.cardSel.size
+      ? `${S.cardSel.size} 张卡会显示成动态异画${quiet.length ? `（其中 ${quiet.length} 张关掉入场立绘）` : ''}。点「一键替换」生效。`
+      : '点「一键替换」恢复原卡面。');
   } catch (e) { fail(e); }
 }
 
@@ -763,6 +773,8 @@ function renderCardStyle(st) {
 
 async function openStyles() {
   S.styleSel = Object.assign({}, (S.state && S.state.cardStyle) || {});
+  S.styleKeep = new Set(((S.state && S.state.cardStyleKeepVoice) || []).map(String));
+  $('#styleVoiceAll').checked = !S.state || S.state.cardStyleVoice !== false;
   $('#styleSearch').value = '';
   $('#styleOnlySel').checked = false;
   $('#styleOverlay').hidden = false;
@@ -787,23 +799,32 @@ function renderStyles() {
       const tip = s && !s.downloaded ? '这个风格的卡面还没下载' : s && s.darkGold ? darkTip : '';
       return `<button type="button" class="style-opt${on ? ' on' : ''}" data-card="${c.id}" data-sid="${s ? s.sid : 0}"${s && !s.downloaded ? ' disabled' : ''}${tip ? ` title="${esc(tip)}"` : ''}>
         <img src="/img/cardtex/${s ? s.tex : c.origTex}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
-        ${s && s.darkGold ? '<i class="gold-tag">暗金框</i>' : ''}<span>${esc(s ? s.name : '原版')}</span></button>`;
+        ${s && s.darkGold ? '<i class="gold-tag">暗金框</i>' : ''}<span>${esc(s ? s.name : '原版')}${s && s.voice ? ' · 语音' : ''}</span></button>`;
     };
     const also = (c.also || []).length ? `<em>同时换：${esc(c.also.join('、'))}</em>` : '';
+    const sel = c.styles.find((s) => (s.sids || [s.sid]).includes(cur));
+    const keep = S.styleKeep.has(String(c.id));
+    const vbtn = sel && sel.voice && $('#styleVoiceAll').checked
+      ? `<button type="button" class="quiet-btn voice-btn${keep ? ' off' : ''}" data-voice="${c.id}" title="${esc(VOICE_TIP)}">语音：${keep ? '原版' : '风格版'}</button>` : '';
     return `<div class="style-card${cur ? ' on' : ''}">
-      <div class="nm">${esc(c.name)}<small>#${c.id}</small>${also}</div>
+      <div class="nm">${esc(c.name)}<small>#${c.id}</small>${also}${vbtn}</div>
       <div class="style-opts">${opt(null)}${c.styles.map(opt).join('')}</div>
     </div>`;
   }).join('') : `<div class="plan-empty">${only ? '还没有选任何风格' : '没有找到这张卡'}</div>`;
   $('#styleCount').textContent = `已选 ${Object.keys(S.styleSel).length} 张 / 共 ${all.length} 张有风格`;
 }
 
+const VOICE_TIP = '这个风格带专属语音（打出、攻击、进化、破坏时的台词）。默认跟着风格换；选「原版」就保留这张卡原来的语音，插画和特效照样换成风格的。'
+  + '注意：如果你本来就拥有这个风格，它的语音也会一起变回原版。';
+
 async function saveStyles() {
   try {
-    onState(await api('/api/card_style', { styles: S.styleSel }));
+    const keepVoice = [...S.styleKeep].filter((id) => S.styleSel[id]).map(Number);
+    const voice = $('#styleVoiceAll').checked;
+    onState(await api('/api/card_style', { styles: S.styleSel, keepVoice, voice }));
     closeStyles();
     const n = Object.keys(S.styleSel).length;
-    toast('ok', '已保存卡牌风格', n ? `${n} 张卡会换成选中的风格。点「一键替换」生效。` : '点「一键替换」恢复原版卡面。');
+    toast('ok', '已保存卡牌风格', n ? `${n} 张卡会换成选中的风格${voice ? '' : '（只换卡面，语音保留原版）'}。点「一键替换」生效。` : '点「一键替换」恢复原版卡面。');
   } catch (e) { fail(e); }
 }
 
@@ -1126,20 +1147,39 @@ function bind() {
   $('#styleClear').addEventListener('click', () => { S.styleSel = {}; renderStyles(); });
   $('#styleSearch').addEventListener('input', renderStyles);
   $('#styleOnlySel').addEventListener('change', renderStyles);
+  $('#styleVoiceAll').addEventListener('change', () => { const t = $('#styleList').scrollTop; renderStyles(); $('#styleList').scrollTop = t; });
   $('#styleList').addEventListener('click', (e) => {
+    const v = e.target.closest('.voice-btn');
+    if (v) {
+      const id = v.dataset.voice;
+      if (S.styleKeep.has(id)) S.styleKeep.delete(id); else S.styleKeep.add(id);
+      const keep = S.styleKeep.has(id);
+      v.classList.toggle('off', keep);
+      v.textContent = `语音：${keep ? '原版' : '风格版'}`;
+      return;
+    }
     const b = e.target.closest('.style-opt');
     if (!b || b.disabled) return;
     const card = b.dataset.card, sid = Number(b.dataset.sid);
     if (sid) S.styleSel[card] = sid; else delete S.styleSel[card];
-    const row = b.closest('.style-card');
-    row.querySelectorAll('.style-opt').forEach((x) => x.classList.toggle('on', x === b));
-    row.classList.toggle('on', !!sid);
-    $('#styleCount').textContent = `已选 ${Object.keys(S.styleSel).length} 张 / 共 ${(S.styleCards || []).length} 张有风格`;
+    const top = $('#styleList').scrollTop;
+    renderStyles();                                  // 语音按钮跟着选中的风格出现/消失
+    $('#styleList').scrollTop = top;
   });
   $('#cardCancel').addEventListener('click', closeCards);
   $('#cardSave').addEventListener('click', saveCards);
   $('#cardClear').addEventListener('click', () => { S.cardSel = new Set(); renderCards(); });
   $('#cardSearch').addEventListener('input', renderCards);
+  $('#cardList').addEventListener('click', (e) => {
+    const b = e.target.closest('.quiet-btn');
+    if (!b) return;
+    e.preventDefault();
+    const id = Number(b.dataset.quiet);
+    if (S.cardQuiet.has(id)) S.cardQuiet.delete(id); else S.cardQuiet.add(id);
+    const q = S.cardQuiet.has(id);
+    b.classList.toggle('off', q);
+    b.textContent = `入场立绘：${q ? '关' : '开'}`;
+  });
   $('#cardList').addEventListener('change', (e) => {
     const id = Number(e.target.dataset.id);
     if (!id) return;

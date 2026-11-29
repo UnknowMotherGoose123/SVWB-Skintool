@@ -48,6 +48,10 @@ class MasterMemory:
             return copy.deepcopy(self.changed[name])
         return msgpack.unpackb(self.raw_table(name), raw=False, strict_map_key=False, ext_hook=_ext_hook)
 
+    def original_table(self, name):
+        """原始数据里的表（不管之前有没有 set_table 改过）。"""
+        return msgpack.unpackb(self.raw_table(name), raw=False, strict_map_key=False, ext_hook=_ext_hook)
+
     def set_table(self, name, rows, high=False):
         self.replaced[name] = _pack_lz4block(rows, high=high)
         self.changed[name] = rows

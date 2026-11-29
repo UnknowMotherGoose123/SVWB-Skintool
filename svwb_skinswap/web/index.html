@@ -280,7 +280,7 @@
   <div class="overlay" id="cardOverlay" hidden>
     <div class="dialog dialog-cards" role="dialog" aria-modal="true" aria-labelledby="cardTitle">
       <h2 id="cardTitle">卡面换成动态异画</h2>
-      <p class="dialog-sub">勾选的卡，普通版和闪卡版都会显示成它的高级异画（带动画和专属登场特效）。只改你电脑上的显示，卡牌本身和对手看到的都不变。为了让人物动画显示出来，会改一处游戏代码，「全部还原」时一起恢复。保存后点「一键替换」生效。</p>
+      <p class="dialog-sub">勾选的卡，普通版和闪卡版都会显示成它的高级异画（带动画和专属登场特效）。只改你电脑上的显示，卡牌本身和对手看到的都不变。为了让人物动画显示出来，会改一处游戏代码，「全部还原」时一起恢复。勾选后可以用右边的「入场立绘」按钮单独关掉这张卡打出时的异画专属登场演出。保存后点「一键替换」生效。</p>
       <div class="card-tools">
         <input id="cardSearch" type="text" placeholder="搜索卡名" spellcheck="false">
         <span class="card-count" id="cardCount"></span>
@@ -298,9 +298,10 @@
   <div class="overlay" id="styleOverlay" hidden>
     <div class="dialog dialog-cards dialog-styles" role="dialog" aria-modal="true" aria-labelledby="styleTitle">
       <h2 id="styleTitle">换成其它卡牌风格</h2>
-      <p class="dialog-sub">每张卡点一下想要的风格（不用拥有这个风格）。普通版、闪卡版都会换成它。只改你电脑上的显示，卡牌本身和对手看到的都不变。同一张卡也选了「卡面异画」时以异画为准。标着「暗金框」的风格在游戏里另有暗金卡框版，卡框要真正拥有才显示，这里只换插画。保存后点「一键替换」生效。</p>
+      <p class="dialog-sub">每张卡点一下想要的风格（不用拥有这个风格）。普通版、闪卡版都会换成它。只改你电脑上的显示，卡牌本身和对手看到的都不变。同一张卡也选了「卡面异画」时以异画为准。标着「暗金框」的风格在游戏里另有暗金卡框版，卡框要真正拥有才显示，这里只换插画。标着「语音」的风格带专属语音，默认跟着换，可以在卡名下改回原版语音。保存后点「一键替换」生效。</p>
       <div class="card-tools">
         <input id="styleSearch" type="text" placeholder="搜索卡名" spellcheck="false">
+        <label class="style-only" title="关掉后，所有选了风格的卡都只换卡面和特效，语音保留这张卡原来的"><input type="checkbox" id="styleVoiceAll">风格语音也一起换</label>
         <label class="style-only"><input type="checkbox" id="styleOnlySel">只看已选</label>
         <span class="card-count" id="styleCount"></span>
       </div>

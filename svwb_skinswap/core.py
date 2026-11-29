@@ -532,6 +532,9 @@ class SkinSwapper:
         self._pre = None
         self.card_art = []                      # 卡面换成动态异画的卡（普通卡 ID），见 _rewrite_cards
         self.card_style = {}                    # 卡牌风格：{普通卡 ID: 风格 ID}，见 _rewrite_card_styles
+        self.card_quiet = []                    # 卡面异画里关掉入场立绘演出的卡（普通卡 ID），见 _quiet_summons
+        self.card_style_keepvoice = []          # 卡牌风格里保留原版语音的卡（普通卡 ID），见 _rewrite_card_styles
+        self.card_style_voice = True            # 总开关：风格的语音也一起换；关掉 = 所有风格都保留原版语音
         self.state = self._load_state()
 
     # ------------------------------------------------------------ state
@@ -956,6 +959,8 @@ class SkinSwapper:
                             report.append('主数据：已让原皮肤按来源皮肤的方式加载进化演出/战斗边框/进化点插图，并同步立绘摆放位置')
                         if self.card_art:
                             report.append(f'卡面：{len(self.card_art)} 张卡显示成动态异画（普通版和闪卡版都换）')
+                            if self.quiet_effective():
+                                report.append(f'卡面：其中 {len(self.quiet_effective())} 张关掉了入场立绘演出')
                         if self.card_style:
                             report.append(f'卡牌风格：{len(self.card_style)} 张卡换成了指定的风格')
 
@@ -987,6 +992,10 @@ class SkinSwapper:
                           {v['name'] for v in written.values()} else [],
                           'card_style': {str(k): int(v) for k, v in self.card_style.items()} if MASTER_NAME in
                           {v['name'] for v in written.values()} else {},
+                          'card_style_keepvoice': self.keepvoice_effective() if MASTER_NAME in
+                          {v['name'] for v in written.values()} else [],
+                          'card_quiet': sorted(int(c) for c in self.card_quiet if int(c) in {int(x) for x in self.card_art})
+                          if MASTER_NAME in {v['name'] for v in written.values()} else [],
                           'hotfix': code_rec,
                           'logic': APPLY_LOGIC, 'time': time.time()}
             self._save_state()
@@ -1386,6 +1395,11 @@ class SkinSwapper:
             out.append({'id': base, 'hp': hp[0], 'name': lab.get(f'CN_{base}') or r[1], 'downloaded': ok})
         return out
 
+    def quiet_effective(self):
+        """实际生效的“关掉入场立绘”的卡（必须同时选了卡面异画）。"""
+        art = {int(x) for x in self.card_art}
+        return sorted(int(c) for c in self.card_quiet if int(c) in art)
+
     def card_style_list(self):
         """有卡牌风格的卡：[{id: 普通卡 ID, name, also: [一起换的同组卡名], origTex: 原卡面贴图,
         styles: [{sid, sids, name, tex, darkGold, downloaded}]}]。
@@ -1403,6 +1417,10 @@ class SkinSwapper:
         cm = {r[0]: r for r in mm.table('CardMaster')}
         lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
         crm = {r[0]: r for r in mm.table('CardResourceMaster')}
+
+        def voice(orig_res, res):
+            a, b = crm.get(orig_res), crm.get(res)
+            return bool(a and b and b[38] and a[38] != b[38])      # [38] VoiceBankName
 
         def tex(res):
             r = crm.get(res)
@@ -1423,12 +1441,12 @@ class SkinSwapper:
                     continue
                 ent = cards.setdefault(c[0], {'id': c[0], 'name': lab.get(f'CN_{c[0]}') or str(c[0]),
                                               'origTex': tex(c[2]), 'raw': []})
-                ent['raw'].append((sid, tex(r[2]), r[4] or 0))
+                ent['raw'].append((sid, tex(r[2]), r[4] or 0, voice(c[2], r[2])))
         # 同一组风格的卡并成一条（编号最小的那张为主）
         merged = {}
         for cid in sorted(cards):
             e = cards[cid]
-            key = tuple(sorted({s for s, _, _ in e['raw']}))
+            key = tuple(sorted({x[0] for x in e['raw']}))
             if key in merged:
                 merged[key]['also'].append(e['name'])
                 continue
@@ -1437,12 +1455,13 @@ class SkinSwapper:
         out = []
         for e in sorted(merged.values(), key=lambda x: x['id']):
             by_tex = {}
-            for sid, t, frame in sorted(e.pop('raw')):
+            for sid, t, frame, vo in sorted(e.pop('raw')):
                 st = by_tex.get(t)
                 if st is None:
                     st = by_tex[t] = {'sid': sid, 'sids': [], 'name': lab.get(f'CN_{sid}') or '', 'tex': t,
-                                      'darkGold': False, 'downloaded': ok(t)}
+                                      'darkGold': False, 'voice': False, 'downloaded': ok(t)}
                 st['sids'].append(sid)
+                st['voice'] = st['voice'] or vo
                 if frame:
                     st['darkGold'] = True
             styles = sorted(by_tex.values(), key=lambda x: min(x['sids']))
@@ -1463,16 +1482,45 @@ class SkinSwapper:
         cmt = mm.table('CardMaster')
         by = {r[0]: r for r in cmt}
         n = 0
-        for r in mm.table('CardStyleResource'):
-            if r[0] not in want:
-                continue
+        srows = [r for r in mm.table('CardStyleResource') if r[0] in want]
+        for r in srows:
             c = by.get(r[1])
             if c and c[2] != r[2]:
                 c[2] = r[2]
                 n += 1
         if n:
             mm.set_table('CardMaster', cmt, high=True)
+        # 保留原版语音：风格资源行里的语音列换回这张卡原本资源行的（插画、特效还是风格的）
+        keep = {int(self.card_style[b]) for b in self.keepvoice_effective()}
+        if keep:
+            orig = {r[0]: r for r in mm.original_table('CardMaster')}
+            crt = mm.table('CardResourceMaster')
+            crm = {r[0]: r for r in crt}
+            m = 0
+            for r in srows:
+                if r[0] not in keep or r[1] not in orig:
+                    continue
+                src, dst = crm.get(orig[r[1]][2]), crm.get(r[2])
+                if not src or not dst or src is dst:
+                    continue
+                for i in self.VOICE_COLS:
+                    if dst[i] != src[i]:
+                        dst[i] = src[i]
+                        m += 1
+            if m:
+                mm.set_table('CardResourceMaster', crt, high=True)
+            n += m
         return n
+
+    # CardResourceMaster 里的语音列：VoiceBankName, PlayVoice, AttackVoice, EvoAttackVoice, EvolveVoice,
+    # EvolveVoiceLifetime, DestroyVoice, EvoDestroyVoice, TokenDestroyVoice, SkillVoice, EvoSkillVoice, ActVoice
+    VOICE_COLS = (38, 39, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50)
+
+    def keepvoice_effective(self):
+        """实际生效的“风格保留原版语音”的卡：选了风格、而且没被卡面异画盖掉。"""
+        art = {int(x) for x in self.card_art}
+        cards = self.card_style_keepvoice if self.card_style_voice else self.card_style
+        return sorted(int(c) for c in cards if int(c) in self.card_style and int(c) not in art)
 
     def _rewrite_cards(self, mm):
         """把 card_art 里的卡（普通版和闪卡版）显示成它的动态异画：
@@ -1513,6 +1561,37 @@ class SkinSwapper:
             mm.set_table('CardMaster', cmt, high=True)
             mm.set_table('HighPremiumCard', sorted(hpby.values(), key=lambda r: r[0]), high=True)
             mm.set_table('StarterCardIdMapper', sorted(mpby.values(), key=lambda r: r[0]), high=True)
+        n += self._quiet_summons(mm)
+        return n
+
+    # CardResourceMaster 里决定打出时登场演出的列：SummonEffectPath, SummonMoveType, SummonTime, SummonFx
+    SUMMON_COLS = (3, 4, 5, 6)
+
+    def _quiet_summons(self, mm):
+        """card_art_quiet 里的卡：保留异画卡面，但打出时不放异画专属的入场立绘演出。
+        异画和普通版的资源行只差登场演出这几列（foil/smn_foil_… 带人物立绘），把异画资源行的这几列换回普通版的。
+        这一行是异画卡和普通卡共用的，真异画卡的入场立绘也会一起关掉。"""
+        quiet = {int(c) for c in self.card_quiet if int(c) in {int(x) for x in self.card_art}}
+        if not quiet:
+            return 0
+        cm = {r[0]: r for r in mm.original_table('CardMaster')}
+        crt = mm.table('CardResourceMaster')
+        crm = {r[0]: r for r in crt}
+        n = 0
+        for base in quiet:
+            rb = cm.get(base)
+            hp = cm.get(rb[8]) if rb else None
+            if not hp or hp[5] != 2:
+                continue
+            src, dst = crm.get(rb[2]), crm.get(hp[2])
+            if not src or not dst:
+                continue
+            for i in self.SUMMON_COLS:
+                if dst[i] != src[i]:
+                    dst[i] = src[i]
+                    n += 1
+        if n:
+            mm.set_table('CardResourceMaster', crt, high=True)
         return n
 
     def _deps(self):
@@ -1590,6 +1669,10 @@ class SkinSwapper:
             return True, '卡面异画设置有变化'
         if norm_styles(self.card_style) != norm_styles(self.state.get('card_style')):
             return True, '卡牌风格设置有变化'
+        if self.quiet_effective() != sorted(map(int, self.state.get('card_quiet') or [])):
+            return True, '异画入场立绘设置有变化'
+        if self.keepvoice_effective() != sorted(map(int, self.state.get('card_style_keepvoice') or [])):
+            return True, '卡牌风格语音设置有变化'
         if self.card_art and any(st['state'] in ('orig', 'partial') for st in hotfix.status(self.data_dir)):
             return True, '游戏更新了代码文件，卡面异画需要重新替换一次'
         if self.logic_stale():

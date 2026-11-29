@@ -25,7 +25,7 @@ from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, 
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗 WB 主战者换皮'
-VERSION = '2.2.1'
+VERSION = '2.2.2'
 PREFERRED_PORT = 47321
 CLS_RANK = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 99: 8, 0: 9}
 # 显式指定 MIME，避免 Windows 注册表把 .js/.css 映射错导致页面加载失败
@@ -229,11 +229,18 @@ class Backend:
                 'dirty': (sorted(swap_list(plan), key=repr) != sorted(swap_list(applied), key=repr)
                           or sorted(self._card_art()) != sorted(self._card_art_applied())
                           or self._card_style() != self._card_style_applied()
+                          or self._card_quiet() != self._card_quiet_applied()
+                          or (self.sw.keepvoice_effective() if self.sw and not self.demo else [])
+                          != (sorted(map(int, self.sw.state.get('card_style_keepvoice') or [])) if self.sw and not self.demo else [])
                           or bool(self.sw and not self.demo and self.sw.logic_stale())),
                 'cardArt': self._card_art(),
                 'cardArtApplied': self._card_art_applied(),
+                'cardQuiet': [int(c) for c in self.cfg.get('card_quiet') or []],
+                'cardQuietApplied': self._card_quiet_applied(),
                 'cardStyle': {str(k): v for k, v in self._card_style().items()},
                 'cardStyleApplied': {str(k): v for k, v in self._card_style_applied().items()},
+                'cardStyleKeepVoice': [int(c) for c in self.cfg.get('card_style_keepvoice') or []],
+                'cardStyleVoice': self.cfg.get('card_style_voice', True) is not False,
                 'skins': {'ver': self.skins_ver, 'loading': self.loading, 'count': len(self.skins)},
                 'task': dict(self.task) if self.task else None,
                 'result': self.result,
@@ -299,6 +306,9 @@ class Backend:
         sw = SkinSwapper(path, self.data_dir, log=lambda m: self.log(m))
         sw.card_art = [int(c) for c in self.cfg.get('card_art') or []]
         sw.card_style = norm_styles(self.cfg.get('card_style'))
+        sw.card_quiet = [int(c) for c in self.cfg.get('card_quiet') or []]
+        sw.card_style_keepvoice = [int(c) for c in self.cfg.get('card_style_keepvoice') or []]
+        sw.card_style_voice = self.cfg.get('card_style_voice', True) is not False
         with self.lock:
             self.sw = sw
             self.game_error = None
@@ -445,16 +455,31 @@ class Backend:
         except Exception as ex:
             raise ApiError(f'读取卡牌数据失败：{ex}')
 
-    def set_card_art(self, ids):
+    def set_card_art(self, ids, quiet=None):
+        """ids：显示成动态异画的卡；quiet：其中关掉入场立绘演出的卡（不传就保持原设置）。"""
         if not isinstance(ids, list):
             raise ApiError('ids 必须是列表')
         ids = sorted({int(x) for x in ids if str(x).isdigit()})
+        if quiet is None:
+            quiet = self.cfg.get('card_quiet') or []
+        if not isinstance(quiet, list):
+            raise ApiError('quiet 必须是列表')
+        quiet = sorted({int(x) for x in quiet if str(x).isdigit() and int(x) in ids})
         with self.lock:
             self.cfg['card_art'] = ids
+            self.cfg['card_quiet'] = quiet
             self._save_cfg()
             if self.sw:
                 self.sw.card_art = ids
+                self.sw.card_quiet = quiet
         return self.state()
+
+    def _card_quiet(self):
+        art = set(self._card_art())
+        return sorted(int(c) for c in self.cfg.get('card_quiet') or [] if int(c) in art)
+
+    def _card_quiet_applied(self):
+        return sorted(int(c) for c in (self.sw.state.get('card_quiet') or [])) if self.sw and not self.demo else []
 
     def _card_style(self):
         return norm_styles(self.cfg.get('card_style'))
@@ -470,15 +495,27 @@ class Backend:
         except Exception as ex:
             raise ApiError(f'读取卡牌风格失败：{ex}')
 
-    def set_card_style(self, styles):
+    def set_card_style(self, styles, keep_voice=None, voice=None):
+        """styles：{普通卡 ID: 风格 ID}；keep_voice：其中保留原版语音的卡（不传就保持原设置）。"""
         if not isinstance(styles, dict):
             raise ApiError('styles 必须是对象')
         st = {k: v for k, v in norm_styles(styles).items() if v}
+        if keep_voice is None:
+            keep_voice = self.cfg.get('card_style_keepvoice') or []
+        if not isinstance(keep_voice, list):
+            raise ApiError('keepVoice 必须是列表')
+        keep_voice = sorted({int(x) for x in keep_voice if str(x).isdigit() and int(x) in st})
+        if voice is None:
+            voice = self.cfg.get('card_style_voice', True) is not False
         with self.lock:
             self.cfg['card_style'] = {str(k): v for k, v in st.items()}
+            self.cfg['card_style_keepvoice'] = keep_voice
+            self.cfg['card_style_voice'] = bool(voice)
             self._save_cfg()
             if self.sw:
                 self.sw.card_style = st
+                self.sw.card_style_keepvoice = keep_voice
+                self.sw.card_style_voice = bool(voice)
         return self.state()
 
     def _has_cards(self):
@@ -605,9 +642,13 @@ class Backend:
                 self.cfg['swaps'] = []
                 self.cfg['card_art'] = []
                 self.cfg['card_style'] = {}
+                self.cfg['card_quiet'] = []
+                self.cfg['card_style_keepvoice'] = []
                 if self.sw:
                     self.sw.card_art = []
                     self.sw.card_style = {}
+                    self.sw.card_quiet = []
+                    self.sw.card_style_keepvoice = []
                 self._save_cfg()
         return self._start_task('revert', '还原', self._do_revert)
 
@@ -1013,9 +1054,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/options':
                 return self._json(b.set_options(body))
             if path == '/api/card_style':
-                return self._json(b.set_card_style(body.get('styles')))
+                return self._json(b.set_card_style(body.get('styles'), body.get('keepVoice'), body.get('voice')))
             if path == '/api/card_art':
-                return self._json(b.set_card_art(body.get('ids')))
+                return self._json(b.set_card_art(body.get('ids'), body.get('quiet')))
             if path == '/api/apply':
                 return self._json(b.apply())
             if path == '/api/revert':
