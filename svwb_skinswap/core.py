@@ -623,13 +623,46 @@ class SkinSwapper:
         return os.path.join(self.backup_dir, h)
 
     def _read_orig(self, row):
-        """读取资源的原始内容（被本工具改过的文件从备份读）。返回解密后的数据或 None。"""
+        """读取资源的原始内容（被本工具改过的文件从备份读）。返回解密后的数据或 None。
+        备份用不了（丢了/大小不对）时，游戏里那份只要不是本工具写进去的，也算原版。"""
         h = row['h']
+        rec = self.state.get('files', {}).get(h)
         bp = self._backup_path(h)
-        p = bp if h in self.state.get('files', {}) and os.path.exists(bp) else self._path(h)
+        if rec and os.path.exists(bp) and os.path.getsize(bp) == row['l']:
+            return xor_file(open(bp, 'rb').read(), row['e'])
+        p = self._path(h)
         if not os.path.exists(p) or os.path.getsize(p) != row['l']:
             return None
-        return xor_file(open(p, 'rb').read(), row['e'])
+        raw = open(p, 'rb').read()
+        if rec and sha1(raw) == rec.get('new'):
+            return None                         # 游戏里是本工具改过的版本，原版只在（已损坏的）备份里
+        return xor_file(raw, row['e'])
+
+    def _read_master(self, rows=None):
+        """读原版主数据；读不到时抛出说明原因和解决办法的 RuntimeError（界面会直接显示）。"""
+        rows = rows or self._rows()
+        row = rows.get(MASTER_NAME)
+        tips = '请先启动游戏，进到主界面等资源下载完成，完全退出游戏后再打开本工具。'
+        if not row:
+            raise RuntimeError('资源索引里没有游戏主数据，可能选的不是影之诗的安装目录，或游戏还没下载过资源。' + tips)
+        data = self._read_orig(row)
+        if data:
+            return data
+        h, need = row['h'], row['l']
+        p, bp = self._path(h), self._backup_path(h)
+        if h in self.state.get('files', {}) and os.path.exists(bp) and os.path.getsize(bp) != need:
+            why = f'主数据的备份已损坏（备份 {os.path.getsize(bp)} 字节，应为 {need} 字节），游戏里那份是本工具改过的'
+        elif not os.path.exists(p):
+            why = f'游戏主数据文件还没下载（{p}）'
+        else:
+            why = (f'游戏主数据文件和资源索引对不上（文件 {os.path.getsize(p)} 字节，索引记录 {need} 字节），'
+                   '通常是游戏刚更新、新数据还没下载完')
+        try:
+            if self.meta_status().get('broken'):
+                tips = '资源索引处于被重置的状态，可以先点顶部的「一键恢复」；不行的话' + tips
+        except Exception:
+            pass
+        raise RuntimeError(f'{why}。{tips}')
 
     # 兼容旧接口
     def _orig_rows(self):
@@ -695,7 +728,7 @@ class SkinSwapper:
     def catalogue(self):
         """全部主战者皮肤的信息（取原始资源，不受当前替换影响）。"""
         rows = self._rows()
-        mm = MasterMemory(self._read_orig(rows[MASTER_NAME]))
+        mm = MasterMemory(self._read_master(rows))
         labels = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
         lsm = mm.table('LeaderSkinMaster')
         ids = {str(r[0]) for r in lsm}
@@ -764,7 +797,7 @@ class SkinSwapper:
             # 并进模型的项目在原皮肤里不一定有同名资源，显示来源的名字
             items.append({'name': nb if status == 'merge' else na, 'from': nb, 'cat': cat, 'status': status})
         keep = sorted(n for n in rows if is_skin_asset(n, a) and rep(n, a, b) not in rows)
-        mm = MasterMemory(self._read_orig(rows[MASTER_NAME]))
+        mm = MasterMemory(self._read_master(rows))
         labels = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
         evolve = None
         if rb and len(rb) > 9:
