@@ -65,7 +65,13 @@ LABEL_PATTERN = r'^(ET_[A-Za-z0-9]+_|ET_[A-Za-z0-9]+_[A-Za-z0-9]+_|LSPT_[NCI]|Ho
 CLASS_NAMES = {0: '中立', 1: '精灵', 2: '皇家护卫', 3: '巫师', 4: '龙族', 5: '梦魇', 6: '主教', 7: '超越者', 99: '特殊'}
 
 # 资源分类（预览和界面展示用），按顺序匹配
+HOME_ASSET = re.compile(r'^(Prefabs/UI/HomeIllustration/|UI/Home/utx_pict_Illustration_|'
+                        r'UI/ArtCollection/Textures/BG/bg_artcollection_home_illustration_|sound/Windows/d/[^/]+/dx_home_|'
+                        r'sound/Windows/f/(bg_oneshot_home|bg_oneshot_home02|bg_loop_home)_)')
+HOME_LABEL = ('HomeIllustMessageText_', 'HomeIllustrationName_')   # 主页台词、主页插画名字：归「主页插画」部分
+
 CATEGORIES = [
+    ('home', '主页插画', HOME_ASSET),                 # 放最前：主页的图/语音/音效不算进其它分类
     ('model', '主战者模型', re.compile(r'^Prefabs/LeaderSkin/class_')),
     ('vs', '对战立绘', re.compile(r'^(Prefabs/LeaderSkin/vs_|Battle/Textures/LeaderSkinVs)')),
     ('evolve', '进化演出', re.compile(r'^Battle/(Effect/Prefab|Timeline)/')),
@@ -134,6 +140,7 @@ IMAGE_KINDS = {
     'deck': [('UI/Deck/utx_tex_deck_set_leader_{id}_char', None)],
     'header': [('Card/Header/log_leader_{id}', None)],
     'card': [('Card/Header/log_{id}0', None)],                 # 卡牌在卡组列表里的横条图（普通卡 ID）
+    'home': [('UI/Home/utx_pict_Illustration_{id}', (480, 480))],               # 主页插画（插画 ID）
     'cardtex': [('Assets/_Wizard2Resources/Card/Textures/{id}', (300, 300))],   # 卡面贴图（卡面资源 ID）
 }
 
@@ -142,7 +149,7 @@ IMAGE_KINDS = {
 #   RandomMatchLeaderSkinTransform：匹配/练习/大奖赛等界面摆放的是“对战立绘”（vs_ 图），参数跟着它走
 #   HomeIllustrationMaster：主界面看板（hi_ 预制体，归在“其他”）
 #   mirror：来源没有专门参数时，原皮肤也去掉（用默认）；copy：只在来源有参数时照抄
-TRANSFORM_TABLES = {'RandomMatchLeaderSkinTransform': ('mirror', 'vs'), 'HomeIllustrationMaster': ('copy', 'other')}
+TRANSFORM_TABLES = {'RandomMatchLeaderSkinTransform': ('mirror', 'vs'), 'HomeIllustrationMaster': ('copy', 'home')}
 
 # LeaderSkinMaster[6] SkinType：1=豪华进化（带专属边框） 2=只有专属边框 其它=普通。
 # 专属边框时，战斗边框/遮罩/进化点框/进化音效库都按 BaseSkinId（为 0 时用自身 ID）加载（反编译 View.dll 确认）
@@ -253,8 +260,8 @@ def game_running():
         for line in out.splitlines():
             name = line.split('","')[0].strip('"')
             low = name.lower()
-            if low == own or '换皮' in name or 'skinswap' in low:
-                continue          # 本工具自己
+            if low == own or '换皮' in name or '工具' in name or 'skinswap' in low or 'toolbox' in low:
+                continue          # 本工具自己（Shadowverse-Toolbox / 旧名“影之诗WB换皮工具”）、独立的“影之诗WB帧率工具"
             if '影之诗' in name or 'shadowverse' in low:
                 return name
     except Exception:
@@ -745,7 +752,10 @@ class SkinSwapper:
                       # 换进化演出会连带换掉战斗边框和进化点插图
                       'evolveFrames': frame_native(ra, rb, ('evolve',)) or (is_special(ra) and not is_special(rb))}
         pat = re.compile(LABEL_PATTERN.replace('{id}', re.escape(b)))
-        subs = [{'key': rep(k, b, a), 'text': v} for k, v in labels.items() if pat.match(k)]
+        subs = [{'key': rep(k, b, a), 'text': v} for k, v in labels.items() if pat.match(k) and not k.startswith(HOME_LABEL)]
+        homes = [{'name': rep(k, b, a), 'text': v, 'cat': 'home', 'status': 'replace'}
+                 for k, v in labels.items() if pat.match(k) and k.startswith(HOME_LABEL) and rep(k, b, a) in labels]
+        items += homes
         cats = []
         for key, label, _ in CATEGORIES:
             its = [x for x in items if x['cat'] == key]
@@ -1315,11 +1325,14 @@ class SkinSwapper:
         d = {r[0]: r for r in lab}
         n = 0
         for a, b, parts in swaps:
-            if not wants(parts, 'subtitle'):
+            want_sub, want_home = wants(parts, 'subtitle'), wants(parts, 'home')
+            if not want_sub and not want_home:
                 continue
             pat = re.compile(LABEL_PATTERN.replace('{id}', re.escape(b)))
             for key, r in list(d.items()):
                 if pat.match(key):
+                    if not (want_home if key.startswith(HOME_LABEL) else want_sub):
+                        continue                  # 主页台词跟着「主页插画」走，其它字幕跟着「字幕与名字」
                     ka = rep(key, b, a)
                     if ka not in d:
                         continue                  # 只替换已有标签，不新增
@@ -1393,6 +1406,23 @@ class SkinSwapper:
             res = str(hp[2])
             ok = all(self._file_ok(rows[n]) for n in (f'Card/Materials/{res}_2_M', f'Prefabs/Foil/{res}') if n in rows)
             out.append({'id': base, 'hp': hp[0], 'name': lab.get(f'CN_{base}') or r[1], 'downloaded': ok})
+        return out
+
+    def home_list(self):
+        """所有主页插画：[{id, name, downloaded}]。ID 有三类：和主战者皮肤同号的、卡牌风格同号的、活动/幻境的。"""
+        rows = self._rows()
+        mrow = rows.get(MASTER_NAME)
+        data = self._read_orig(mrow) if mrow else None
+        if not data:
+            return []
+        mm = MasterMemory(data)
+        lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        out = []
+        for r in mm.table('HomeIllustrationMaster'):
+            hid = str(r[0])
+            need = [n for n in rows if HOME_ASSET.search(n) and tok(hid).search(n) and not n.startswith('sound/')]
+            out.append({'id': hid, 'name': lab.get(f'HomeIllustrationName_{hid}') or hid,
+                        'downloaded': bool(need) and all(self._file_ok(rows[n]) for n in need)})
         return out
 
     def quiet_effective(self):

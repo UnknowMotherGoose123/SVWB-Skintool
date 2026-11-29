@@ -1,5 +1,5 @@
 'use strict';
-/* 影之诗 WB 主战者换皮 —— 界面逻辑（原生 JS，无依赖） */
+/* 影之诗工具箱 —— 界面逻辑（原生 JS，无依赖） */
 
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -134,6 +134,7 @@ function onState(st) {
   renderActions(st);
   renderCardArt(st);
   renderCardStyle(st);
+  renderHomeBar(st);
   renderTask(st.task);
 
   if (st.logSeq !== S.logSeq) loadLogs();
@@ -152,6 +153,11 @@ function onState(st) {
 
   if (!st.game.ok && !S.dirOpen && !S.dirDismissed) openDir(true);
   if (first) document.body.classList.add('ready');
+  if (first) {
+    let t = 'skin';
+    try { t = localStorage.getItem('svwb.tab') || 'skin'; } catch (e) { /* 忽略 */ }
+    setTab(t);
+  } else if (S.tab !== 'skin' && st.game.ok && !S.paneInit) setTab(S.tab);   // 游戏目录载入后再初始化页面内容
 }
 
 function setDot(kind) {
@@ -624,8 +630,9 @@ function renderActions(st) {
   const blocked = !st.game.ok || !!st.game.running || busy || !!(st.meta && st.meta.broken);
   const btn = $('#btnApply');
   const txt = $('#applyText');
-  const planN = st.plan.length + (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length;
-  const appliedN = st.applied.length + (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length;
+  const planN = st.plan.length + (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length;
+  const appliedN = st.applied.length + (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length
+    + (st.homeApplied || []).length;
   let label = '一键替换', disabled = blocked;
   if (!planN && !appliedN) { disabled = true; btn.title = '先在上方选好两侧皮肤并加入方案'; }
   else if (!planN && appliedN) { label = '应用（撤销全部替换）'; btn.title = ''; }
@@ -695,8 +702,8 @@ async function onFpsToggle(e) {
 async function doApply() {
   const st = S.state;
   if (!st) return;
-  const art = (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length;
-  const artApplied = (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length;
+  const art = (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length;
+  const artApplied = (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length + (st.homeApplied || []).length;
   if (!st.plan.length && !art && (st.applied.length || artApplied)) { openConfirm(); return; }
   try { onState(await api('/api/apply', {})); } catch (e) { fail(e); }
 }
@@ -711,20 +718,19 @@ function renderCardArt(st) {
   else if (!sel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原卡面';
   else sum.innerHTML = `<span class="on">已选 ${sel.length} 张</span> · 点「一键替换」生效`;
   $('#btnCardArt').disabled = !st.game.ok || !!st.task;
+  $('#dotArt').hidden = JSON.stringify(sel) === JSON.stringify(done) && qSame;
 }
 
 async function openCards() {
   S.cardSel = new Set((S.state && S.state.cardArt) || []);
   S.cardQuiet = new Set((S.state && S.state.cardQuiet) || []);
   $('#cardSearch').value = '';
-  $('#cardOverlay').hidden = false;
   if (!S.cards) {
-    try { S.cards = (await api('/api/cards')).cards; } catch (e) { closeCards(); fail(e); return; }
+    try { S.cards = (await api('/api/cards')).cards; } catch (e) { fail(e); return; }
   }
   renderCards();
   $('#cardSearch').focus();
 }
-function closeCards() { $('#cardOverlay').hidden = true; }
 
 const QUIET_TIP = '打出这张卡时，异画专属的人物立绘登场演出。关掉后卡面异画照样显示，只是登场时放普通版的演出。'
   + '注意：如果你本来就拥有这张卡的真异画版，它的入场立绘也会一起关掉。';
@@ -751,10 +757,6 @@ async function saveCards() {
   try {
     const quiet = [...S.cardQuiet].filter((id) => S.cardSel.has(id));
     onState(await api('/api/card_art', { ids: [...S.cardSel], quiet }));
-    closeCards();
-    toast('ok', '已保存卡面设置', S.cardSel.size
-      ? `${S.cardSel.size} 张卡会显示成动态异画${quiet.length ? `（其中 ${quiet.length} 张关掉入场立绘）` : ''}。点「一键替换」生效。`
-      : '点「一键替换」恢复原卡面。');
   } catch (e) { fail(e); }
 }
 
@@ -769,6 +771,7 @@ function renderCardStyle(st) {
   else if (!n) sum.innerHTML = '已全部恢复原版 · 点「一键替换」生效';
   else sum.innerHTML = `<span class="on">已选 ${n} 张</span> · 点「一键替换」生效`;
   $('#btnCardStyle').disabled = !st.game.ok || !!st.task;
+  $('#dotStyle').hidden = styleKey(sel) === styleKey(done);
 }
 
 async function openStyles() {
@@ -777,14 +780,12 @@ async function openStyles() {
   $('#styleVoiceAll').checked = !S.state || S.state.cardStyleVoice !== false;
   $('#styleSearch').value = '';
   $('#styleOnlySel').checked = false;
-  $('#styleOverlay').hidden = false;
   if (!S.styleCards) {
-    try { S.styleCards = (await api('/api/card_styles')).cards; } catch (e) { closeStyles(); fail(e); return; }
+    try { S.styleCards = (await api('/api/card_styles')).cards; } catch (e) { fail(e); return; }
   }
   renderStyles();
   $('#styleSearch').focus();
 }
-function closeStyles() { $('#styleOverlay').hidden = true; }
 
 function renderStyles() {
   const q = $('#styleSearch').value.trim();
@@ -822,9 +823,92 @@ async function saveStyles() {
     const keepVoice = [...S.styleKeep].filter((id) => S.styleSel[id]).map(Number);
     const voice = $('#styleVoiceAll').checked;
     onState(await api('/api/card_style', { styles: S.styleSel, keepVoice, voice }));
-    closeStyles();
-    const n = Object.keys(S.styleSel).length;
-    toast('ok', '已保存卡牌风格', n ? `${n} 张卡会换成选中的风格${voice ? '' : '（只换卡面，语音保留原版）'}。点「一键替换」生效。` : '点「一键替换」恢复原版卡面。');
+  } catch (e) { fail(e); }
+}
+
+/* ------------------------------------------------------------------ 选项卡 */
+const TAB_PANES = { art: '#cardOverlay', style: '#styleOverlay', home: '#homeOverlay' };
+function mountPanes() {
+  // 卡面异画 / 卡牌风格 / 主页插画原来是弹窗：把内容搬进主区域左栏，作为选项卡页面
+  for (const [k, sel] of Object.entries(TAB_PANES)) {
+    const ov = $(sel);
+    if (!ov) continue;
+    const pane = document.createElement('section');
+    pane.className = 'pane';
+    pane.id = `pane-${k}`;
+    pane.hidden = true;
+    pane.appendChild(ov.querySelector('.dialog'));
+    $('.main').insertBefore(pane, $('.stage'));
+    ov.remove();
+  }
+}
+function setTab(t) {
+  if (!['skin', 'art', 'style', 'home'].includes(t)) t = 'skin';
+  S.tab = t;
+  $('#app').dataset.tab = t;
+  document.querySelectorAll('#tabs .tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
+  $('.browser').hidden = t !== 'skin';
+  for (const k of Object.keys(TAB_PANES)) $(`#pane-${k}`).hidden = t !== k;
+  S.paneInit = !!(S.state && S.state.game.ok);
+  if (S.paneInit) {
+    if (t === 'art') openCards();
+    else if (t === 'style') openStyles();
+    else if (t === 'home') openHomes();
+  }
+  try { localStorage.setItem('svwb.tab', t); } catch (e) { /* 忽略 */ }
+}
+
+/* ------------------------------------------------------------------ 主页插画 */
+function pairKey(list) { return JSON.stringify((list || []).map((p) => [p.target, p.source]).sort()); }
+function homeName(id) {
+  const h = (S.homes || []).find((x) => x.id === String(id));
+  return h ? h.name : String(id);
+}
+function renderHomeBar(st) {
+  const sel = st.homeSwaps || [], done = st.homeApplied || [];
+  const sum = $('#homeSum');
+  if (!sel.length && !done.length) sum.textContent = '把你装备的主页插画显示成其它任意一张';
+  else if (pairKey(sel) === pairKey(done)) sum.innerHTML = `<span class="on">${sel.length} 组已生效</span>`;
+  else if (!sel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原样';
+  else sum.innerHTML = `<span class="on">已选 ${sel.length} 组</span> · 点「一键替换」生效`;
+  $('#btnHome').disabled = !st.game.ok || !!st.task;
+  $('#dotHome').hidden = pairKey(sel) === pairKey(done);
+}
+
+async function openHomes() {
+  S.homeSel = ((S.state && S.state.homeSwaps) || []).map((p) => ({ target: p.target, source: p.source }));
+  S.homePick = { a: '', b: '', slot: 'a' };
+  $('#homeSearch').value = '';
+  if (!S.homes) {
+    try { S.homes = (await api('/api/homes')).homes; } catch (e) { fail(e); return; }
+  }
+  renderHomes();
+  $('#homeSearch').focus();
+}
+
+function renderHomes() {
+  const pk = S.homePick;
+  for (const k of ['a', 'b']) {
+    const el = $(k === 'a' ? '#homeSlotA' : '#homeSlotB');
+    el.classList.toggle('active', pk.slot === k);
+    el.classList.toggle('filled', !!pk[k]);
+    el.querySelector('b').textContent = pk[k] ? homeName(pk[k]) : '点下面的插画';
+  }
+  $('#homeAdd').disabled = !pk.a || !pk.b || pk.a === pk.b;
+  $('#homePairs').innerHTML = S.homeSel.map((p, i) =>
+    `<span class="home-pair">${esc(homeName(p.target))} → ${esc(homeName(p.source))}<button type="button" data-del="${i}" title="移除">×</button></span>`).join('');
+  const q = $('#homeSearch').value.trim();
+  const all = S.homes || [];
+  const list = all.filter((h) => !q || h.name.includes(q) || h.id.includes(q));
+  $('#homeGrid').innerHTML = list.length ? list.map((h) => `<button type="button" class="home-tile${pk.a === h.id ? ' is-a' : ''}${pk.b === h.id ? ' is-b' : ''}" data-id="${h.id}"${h.downloaded ? '' : ' disabled title="这张主页插画还没下载"'}>
+      <img src="/img/home/${h.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><span>${esc(h.name)}</span></button>`).join('')
+    : '<div class="plan-empty">没有找到这张插画</div>';
+  $('#homeCount').textContent = `已选 ${S.homeSel.length} 组 / 共 ${all.length} 张`;
+}
+
+async function saveHomes() {
+  try {
+    onState(await api('/api/home_swaps', { pairs: S.homeSel }));
   } catch (e) { fail(e); }
 }
 
@@ -949,6 +1033,7 @@ function closeConfirm() { $('#confirmOverlay').hidden = true; }
 async function doRevert() {
   closeConfirm();
   try { onState(await api('/api/revert', { clearPlan: true })); } catch (e) { fail(e); }
+  if (S.tab && S.tab !== 'skin') setTab(S.tab);
 }
 
 /* ------------------------------------------------------------------ 目录 */
@@ -1140,14 +1225,41 @@ function bind() {
   $('#updGo').addEventListener('click', doInstall);
   $('#confirmNo').addEventListener('click', closeConfirm);
   $('#confirmYes').addEventListener('click', doRevert);
-  $('#btnCardArt').addEventListener('click', openCards);
-  $('#btnCardStyle').addEventListener('click', openStyles);
-  $('#styleCancel').addEventListener('click', closeStyles);
-  $('#styleSave').addEventListener('click', saveStyles);
-  $('#styleClear').addEventListener('click', () => { S.styleSel = {}; renderStyles(); });
+  $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('.tab'); if (b) setTab(b.dataset.tab); });
+  document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.goto)));
+  $('#homeClear').addEventListener('click', () => { S.homeSel = []; renderHomes(); saveHomes(); });
+  $('#homeSearch').addEventListener('input', renderHomes);
+  $('#homeSlotA').addEventListener('click', () => { S.homePick.slot = 'a'; renderHomes(); });
+  $('#homeSlotB').addEventListener('click', () => { S.homePick.slot = 'b'; renderHomes(); });
+  $('#homeAdd').addEventListener('click', () => {
+    const { a, b } = S.homePick;
+    if (!a || !b || a === b) return;
+    S.homeSel = S.homeSel.filter((p) => p.target !== a).concat([{ target: a, source: b }]);
+    S.homePick = { a: '', b: '', slot: 'a' };
+    renderHomes();
+    saveHomes();
+  });
+  $('#homePairs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-del]');
+    if (!b) return;
+    S.homeSel.splice(Number(b.dataset.del), 1);
+    renderHomes();
+    saveHomes();
+  });
+  $('#homeGrid').addEventListener('click', (e) => {
+    const t = e.target.closest('.home-tile');
+    if (!t || t.disabled) return;
+    const pk = S.homePick;
+    pk[pk.slot] = t.dataset.id;
+    if (pk.slot === 'a') pk.slot = 'b';
+    const top = $('#homeGrid').scrollTop;
+    renderHomes();
+    $('#homeGrid').scrollTop = top;
+  });
+  $('#styleClear').addEventListener('click', () => { S.styleSel = {}; renderStyles(); saveStyles(); });
   $('#styleSearch').addEventListener('input', renderStyles);
   $('#styleOnlySel').addEventListener('change', renderStyles);
-  $('#styleVoiceAll').addEventListener('change', () => { const t = $('#styleList').scrollTop; renderStyles(); $('#styleList').scrollTop = t; });
+  $('#styleVoiceAll').addEventListener('change', () => { const t = $('#styleList').scrollTop; renderStyles(); $('#styleList').scrollTop = t; saveStyles(); });
   $('#styleList').addEventListener('click', (e) => {
     const v = e.target.closest('.voice-btn');
     if (v) {
@@ -1156,6 +1268,7 @@ function bind() {
       const keep = S.styleKeep.has(id);
       v.classList.toggle('off', keep);
       v.textContent = `语音：${keep ? '原版' : '风格版'}`;
+      saveStyles();
       return;
     }
     const b = e.target.closest('.style-opt');
@@ -1165,10 +1278,9 @@ function bind() {
     const top = $('#styleList').scrollTop;
     renderStyles();                                  // 语音按钮跟着选中的风格出现/消失
     $('#styleList').scrollTop = top;
+    saveStyles();
   });
-  $('#cardCancel').addEventListener('click', closeCards);
-  $('#cardSave').addEventListener('click', saveCards);
-  $('#cardClear').addEventListener('click', () => { S.cardSel = new Set(); renderCards(); });
+  $('#cardClear').addEventListener('click', () => { S.cardSel = new Set(); renderCards(); saveCards(); });
   $('#cardSearch').addEventListener('input', renderCards);
   $('#cardList').addEventListener('click', (e) => {
     const b = e.target.closest('.quiet-btn');
@@ -1179,6 +1291,7 @@ function bind() {
     const q = S.cardQuiet.has(id);
     b.classList.toggle('off', q);
     b.textContent = `入场立绘：${q ? '关' : '开'}`;
+    saveCards();
   });
   $('#cardList').addEventListener('change', (e) => {
     const id = Number(e.target.dataset.id);
@@ -1186,6 +1299,7 @@ function bind() {
     if (e.target.checked) S.cardSel.add(id); else S.cardSel.delete(id);
     e.target.closest('.card-item').classList.toggle('on', e.target.checked);
     $('#cardCount').textContent = `已选 ${S.cardSel.size} / ${(S.cards || []).length}`;
+    saveCards();
   });
   $('#btnCheck').addEventListener('click', doCheck);
   $('#verChip').addEventListener('click', onVersionClick);
@@ -1212,9 +1326,7 @@ function bind() {
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (!$('#cardOverlay').hidden) closeCards();
-      else if (!$('#styleOverlay').hidden) closeStyles();
-      else if (!$('#newsOverlay').hidden) closeWhatsNew();
+      if (!$('#newsOverlay').hidden) closeWhatsNew();
       else if (!$('#updOverlay').hidden) closeUpdate();
       else if (!$('#confirmOverlay').hidden) closeConfirm();
       else if (!$('#dirOverlay').hidden) closeDir();
@@ -1239,6 +1351,7 @@ function bind() {
 
 /* ------------------------------------------------------------------ 启动 */
 loadPrefs();
+mountPanes();
 bind();
 setActive('a');
 renderSkeleton();

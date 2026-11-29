@@ -36,27 +36,27 @@ jobs:
       - name: 打包
         run: python tools/build_exe.py
 
-      - name: 改成英文文件名
+      - name: 文件名加上版本号
         shell: pwsh
         run: |
           $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dev' }
           $exe = Get-ChildItem dist -Filter *.exe | Select-Object -First 1
-          Copy-Item $exe.FullName "dist/SVWBSkinSwap-$ver.exe"
+          Copy-Item $exe.FullName "dist/Shadowverse-Toolbox-$ver.exe"
           Get-ChildItem dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SVWBSkinSwap
-          path: dist/SVWBSkinSwap-*.exe
+          name: Shadowverse-Toolbox
+          path: dist/Shadowverse-Toolbox-*.exe
 
       # 发布说明：这个提交的说明（去掉署名行）+ exe 的 SHA-256。工具升级后弹出的更新公告读的就是它
       - name: 生成发布说明
         if: github.ref_type == 'tag'
-        run: python tools/release_notes.py "dist/SVWBSkinSwap-${{ github.ref_name }}.exe" release_notes.md
+        run: python tools/release_notes.py "dist/Shadowverse-Toolbox-${{ github.ref_name }}.exe" release_notes.md
 
       - name: 发布 Release
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/SVWBSkinSwap-*.exe
+          files: dist/Shadowverse-Toolbox-*.exe
           body_path: release_notes.md

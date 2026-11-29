@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>影之诗 WB 主战者换皮</title>
+<title>影之诗工具箱</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="app.css">
 </head>
@@ -48,12 +48,19 @@
     <div class="brand">
       <img src="icon.svg" alt="" class="brand-icon">
       <div class="brand-text">
-        <div class="brand-title">主战者换皮</div>
+        <div class="brand-title">影之诗工具箱</div>
         <div class="brand-sub">SHADOWVERSE · WORLDS BEYOND</div>
       </div>
       <button id="verChip" class="ver-chip" type="button" title="检查 GitHub 上有没有新版本"><span class="ver-dot"></span><span id="verText">v—</span></button>
       <span id="demoBadge" class="badge badge-demo" hidden>演示模式</span>
     </div>
+
+    <nav class="tabs" id="tabs" aria-label="功能">
+      <button class="tab on" type="button" data-tab="skin">主战者换皮</button>
+      <button class="tab" type="button" data-tab="art">卡面异画<i class="tab-dot" id="dotArt" hidden></i></button>
+      <button class="tab" type="button" data-tab="style">卡牌风格<i class="tab-dot" id="dotStyle" hidden></i></button>
+      <button class="tab" type="button" data-tab="home">主页插画<i class="tab-dot" id="dotHome" hidden></i></button>
+    </nav>
 
     <button id="dirChip" class="dir-chip" type="button" title="更换游戏目录">
       <span class="dot" id="dirDot"></span>
@@ -182,11 +189,15 @@
         </div>
         <div class="cardart-bar" id="cardArtBar">
           <div class="cardart-text"><b>卡面异画</b><span id="cardArtSum">把普通卡显示成带动画的高级异画</span></div>
-          <button class="btn btn-ghost btn-sm" id="btnCardArt" type="button">选择卡牌</button>
+          <button class="btn btn-ghost btn-sm" id="btnCardArt" type="button" data-goto="art">去设置</button>
         </div>
         <div class="cardart-bar" id="cardStyleBar">
           <div class="cardart-text"><b>卡牌风格</b><span id="cardStyleSum">把卡显示成联动、Q 版等其它卡牌风格</span></div>
-          <button class="btn btn-ghost btn-sm" id="btnCardStyle" type="button">选择风格</button>
+          <button class="btn btn-ghost btn-sm" id="btnCardStyle" type="button" data-goto="style">去设置</button>
+        </div>
+        <div class="cardart-bar" id="homeBar">
+          <div class="cardart-text"><b>主页插画</b><span id="homeSum">把你装备的主页插画显示成其它任意一张</span></div>
+          <button class="btn btn-ghost btn-sm" id="btnHome" type="button" data-goto="home">去设置</button>
         </div>
         <button class="btn btn-gold btn-lg" id="btnApply" type="button"><svg class="ico"><use href="#i-bolt"/></svg><span id="applyText">一键替换</span></button>
         <button class="btn btn-danger-ghost" id="btnRevert" type="button"><svg class="ico"><use href="#i-undo"/></svg>全部还原</button>
@@ -280,7 +291,7 @@
   <div class="overlay" id="cardOverlay" hidden>
     <div class="dialog dialog-cards" role="dialog" aria-modal="true" aria-labelledby="cardTitle">
       <h2 id="cardTitle">卡面换成动态异画</h2>
-      <p class="dialog-sub">勾选的卡，普通版和闪卡版都会显示成它的高级异画（带动画和专属登场特效）。只改你电脑上的显示，卡牌本身和对手看到的都不变。为了让人物动画显示出来，会改一处游戏代码，「全部还原」时一起恢复。勾选后可以用右边的「入场立绘」按钮单独关掉这张卡打出时的异画专属登场演出。保存后点「一键替换」生效。</p>
+      <p class="dialog-sub">勾选的卡，普通版和闪卡版都会显示成它的高级异画（带动画和专属登场特效）。只改你电脑上的显示，卡牌本身和对手看到的都不变。为了让人物动画显示出来，会改一处游戏代码，「全部还原」时一起恢复。勾选后可以用右边的「入场立绘」按钮单独关掉这张卡打出时的异画专属登场演出。改动自动保存，点右边的「一键替换」生效。</p>
       <div class="card-tools">
         <input id="cardSearch" type="text" placeholder="搜索卡名" spellcheck="false">
         <span class="card-count" id="cardCount"></span>
@@ -288,8 +299,6 @@
       <div class="card-list" id="cardList"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌…</div></div>
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="cardClear" type="button">全部取消</button>
-        <button class="btn btn-ghost" id="cardCancel" type="button">取消</button>
-        <button class="btn btn-violet" id="cardSave" type="button">保存</button>
       </div>
     </div>
   </div>
@@ -298,7 +307,7 @@
   <div class="overlay" id="styleOverlay" hidden>
     <div class="dialog dialog-cards dialog-styles" role="dialog" aria-modal="true" aria-labelledby="styleTitle">
       <h2 id="styleTitle">换成其它卡牌风格</h2>
-      <p class="dialog-sub">每张卡点一下想要的风格（不用拥有这个风格）。普通版、闪卡版都会换成它。只改你电脑上的显示，卡牌本身和对手看到的都不变。同一张卡也选了「卡面异画」时以异画为准。标着「暗金框」的风格在游戏里另有暗金卡框版，卡框要真正拥有才显示，这里只换插画。标着「语音」的风格带专属语音，默认跟着换，可以在卡名下改回原版语音。保存后点「一键替换」生效。</p>
+      <p class="dialog-sub">每张卡点一下想要的风格（不用拥有这个风格）。普通版、闪卡版都会换成它。只改你电脑上的显示，卡牌本身和对手看到的都不变。同一张卡也选了「卡面异画」时以异画为准。标着「暗金框」的风格在游戏里另有暗金卡框版，卡框要真正拥有才显示，这里只换插画。标着「语音」的风格带专属语音，默认跟着换，可以在卡名下改回原版语音。改动自动保存，点右边的「一键替换」生效。</p>
       <div class="card-tools">
         <input id="styleSearch" type="text" placeholder="搜索卡名" spellcheck="false">
         <label class="style-only" title="关掉后，所有选了风格的卡都只换卡面和特效，语音保留这张卡原来的"><input type="checkbox" id="styleVoiceAll">风格语音也一起换</label>
@@ -308,8 +317,29 @@
       <div class="style-list" id="styleList"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌风格…</div></div>
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="styleClear" type="button">全部恢复原版</button>
-        <button class="btn btn-ghost" id="styleCancel" type="button">取消</button>
-        <button class="btn btn-violet" id="styleSave" type="button">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 主页插画 ================= -->
+  <div class="overlay" id="homeOverlay" hidden>
+    <div class="dialog dialog-cards dialog-home" role="dialog" aria-modal="true" aria-labelledby="homeTitle">
+      <h2 id="homeTitle">主页插画换成其它插画</h2>
+      <p class="dialog-sub">先在游戏里装备一张你有的主页插画，再在这里点它（「我装备的」），然后点想显示成的那张。插画、动画、主页语音和台词都会换成那张的，可以设置多组。只改你电脑上的显示。改动自动保存，点右边的「一键替换」生效。</p>
+      <div class="home-pick">
+        <button type="button" class="home-slot" id="homeSlotA" data-slot="a"><small>我装备的</small><b>点下面的插画</b></button>
+        <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
+        <button type="button" class="home-slot" id="homeSlotB" data-slot="b"><small>想显示成</small><b>点下面的插画</b></button>
+        <button type="button" class="btn btn-gold btn-sm" id="homeAdd" disabled>加入</button>
+      </div>
+      <div class="home-pairs" id="homePairs"></div>
+      <div class="card-tools">
+        <input id="homeSearch" type="text" placeholder="搜索插画名字" spellcheck="false">
+        <span class="card-count" id="homeCount"></span>
+      </div>
+      <div class="home-grid" id="homeGrid"><div class="detected-loading"><div class="spinner"></div>正在读取主页插画…</div></div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="homeClear" type="button">全部清空</button>
       </div>
     </div>
   </div>

@@ -24,8 +24,8 @@ from . import fps, updates
 from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, norm_styles, swap_list, swap_record, PART_KEYS
 
 APP_ID = 'svwb-skinswap'
-APP_NAME = '影之诗 WB 主战者换皮'
-VERSION = '2.2.2'
+APP_NAME = '影之诗工具箱'
+VERSION = '2.3.0'
 PREFERRED_PORT = 47321
 CLS_RANK = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 99: 8, 0: 9}
 # 显式指定 MIME，避免 Windows 注册表把 .js/.css 映射错导致页面加载失败
@@ -143,7 +143,7 @@ class Backend:
 
         def run():
             try:
-                notes = updates.release_notes(last, VERSION, f'SVWBSkinSwap/{VERSION}')
+                notes = updates.release_notes(last, VERSION, f'Shadowverse-Toolbox/{VERSION}')
             except Exception as ex:
                 self.log(f'取更新说明失败：{ex}', 'debug')
                 return
@@ -168,6 +168,11 @@ class Backend:
                 cfg.update(json.load(fp))
         except Exception:
             pass
+        if not cfg.get('parts_home'):
+            for x in cfg.get('swaps', []):
+                if len(x) > 2 and isinstance(x[2], list) and 'other' in x[2] and 'home' not in x[2]:
+                    x[2].append('home')
+            cfg['parts_home'] = 1
         cfg['swaps'] = [swap_record(*x) for x in swap_list(cfg.get('swaps', []))]
         return cfg
 
@@ -205,17 +210,60 @@ class Backend:
             self.quit_event.wait(4)
 
     # ------------------------------------------------------------ state
-    def _applied(self):
+    def _applied_all(self):
         if self.demo:
             return list(self.demo_applied)
         if not self.sw:
             return []
         return [list(x) for x in self.sw.state.get('applied', [])]
 
+    def _applied(self):
+        """已生效的主战者换皮（不含主页插画替换；被主页插画替换占用的「主页」部分按方案里的显示）。"""
+        plan = {(a, b): parts for a, b, parts in swap_list(self.cfg.get('swaps', []))}
+        homes = {a for a, _ in self._home_pairs()}
+        out = []
+        for a, b, parts in swap_list(self._applied_all()):
+            if parts == ('home',):
+                continue
+            if a in homes and (a, b) in plan:
+                parts = plan[(a, b)]
+            out.append(swap_record(a, b, parts))
+        return out
+
+    def _home_applied(self):
+        return [[a, b] for a, b, parts in swap_list(self._applied_all()) if parts == ('home',)]
+
+    def _home_pairs(self):
+        out, seen = [], set()
+        for x in self.cfg.get('home_swaps') or []:
+            a, b = str(x[0]), str(x[1])
+            if a and b and a != b and a not in seen:
+                seen.add(a)
+                out.append((a, b))
+        return out
+
+    def _engine_swaps(self):
+        """交给替换引擎的完整方案：主战者换皮 + 主页插画替换。
+        同一张主页插画两边都会改到时以「主页插画」这边为准（把那组换皮的「主页插画」部分去掉）。"""
+        homes = self._home_pairs()
+        targets = {a for a, _ in homes}
+        out = []
+        for a, b, parts in swap_list(self.cfg.get('swaps', [])):
+            if a in targets and (parts is None or 'home' in parts):
+                keep = [k for k in (parts or PART_KEYS) if k != 'home']
+                if not keep:
+                    continue
+                a, b, parts = swap_list([(a, b, keep)])[0]
+            out.append((a, b, parts))
+        out += [(a, b, ('home',)) for a, b in homes]
+        return out
+
     def state(self):
         with self.lock:
             applied = self._applied()
             plan = self.cfg.get('swaps', [])
+            eng = self._engine_swaps()
+            eng_applied = swap_list(self._applied_all())
             return {
                 'app': {'id': APP_ID, 'name': APP_NAME, 'version': VERSION, 'demo': self.demo,
                         'dataDir': self.data_dir},
@@ -226,7 +274,7 @@ class Backend:
                 'plan': [self._plan_item(x) for x in swap_list(plan)],
                 'applied': [self._plan_item(x) for x in swap_list(applied)],
                 'parts': PART_KEYS,
-                'dirty': (sorted(swap_list(plan), key=repr) != sorted(swap_list(applied), key=repr)
+                'dirty': (sorted(swap_list(eng), key=repr) != sorted(eng_applied, key=repr)
                           or sorted(self._card_art()) != sorted(self._card_art_applied())
                           or self._card_style() != self._card_style_applied()
                           or self._card_quiet() != self._card_quiet_applied()
@@ -239,6 +287,8 @@ class Backend:
                 'cardQuietApplied': self._card_quiet_applied(),
                 'cardStyle': {str(k): v for k, v in self._card_style().items()},
                 'cardStyleApplied': {str(k): v for k, v in self._card_style_applied().items()},
+                'homeSwaps': [{'target': a, 'source': b} for a, b in self._home_pairs()],
+                'homeApplied': [{'target': a, 'source': b} for a, b in self._home_applied()],
                 'cardStyleKeepVoice': [int(c) for c in self.cfg.get('card_style_keepvoice') or []],
                 'cardStyleVoice': self.cfg.get('card_style_voice', True) is not False,
                 'skins': {'ver': self.skins_ver, 'loading': self.loading, 'count': len(self.skins)},
@@ -347,7 +397,7 @@ class Backend:
                 with self.lock:
                     self.loading = False
             self.refresh_meta()
-            if sw is self.sw and (self.cfg.get('swaps') or self._applied()) \
+            if sw is self.sw and (self._engine_swaps() or self._applied_all()) \
                     and not (self.meta_info and self.meta_info.get('broken')):
                 self.auto_check(allow_apply=auto_check and self.cfg.get('auto_rescan', True))
             self._prewarm(sw)
@@ -472,6 +522,42 @@ class Backend:
             if self.sw:
                 self.sw.card_art = ids
                 self.sw.card_quiet = quiet
+        return self.state()
+
+    def homes_payload(self):
+        if not self.sw or self.demo:
+            return {'homes': []}
+        try:
+            homes = self.sw.home_list()
+        except Exception as ex:
+            raise ApiError(f'读取主页插画失败：{ex}')
+        with self.lock:
+            self.home_names = {h['id']: h['name'] for h in homes}
+        return {'homes': homes}
+
+    def _home_name(self, hid):
+        names = getattr(self, 'home_names', None)
+        if names is None and self.sw and not self.demo:
+            try:
+                self.homes_payload()
+            except ApiError:
+                pass
+            names = getattr(self, 'home_names', None) or {}
+        return f'{(names or {}).get(str(hid), hid)}({hid})'
+
+    def set_home_swaps(self, pairs):
+        if not isinstance(pairs, list):
+            raise ApiError('pairs 必须是列表')
+        out, seen = [], set()
+        for p in pairs:
+            a, b = str(p.get('target', '')), str(p.get('source', ''))
+            if not a.isdigit() or not b.isdigit() or a == b or a in seen:
+                continue
+            seen.add(a)
+            out.append([a, b])
+        with self.lock:
+            self.cfg['home_swaps'] = out
+            self._save_cfg()
         return self.state()
 
     def _card_quiet(self):
@@ -624,12 +710,13 @@ class Backend:
     def apply(self):
         self._require_game()
         self._require_idle()
-        swaps = [tuple(s) for s in self.cfg.get('swaps', [])]
+        swaps = self._engine_swaps()
         if not swaps and not self._has_cards():
             return self._start_task('revert', '还原', self._do_revert)
         art = self._card_art()
         sty = self._card_style()
-        self.log('开始替换：' + '，'.join([f'{self._name(a)} → {self._name(b)}' + ('' if parts is None else f'（只替换 {len(parts)} 部分）')
+        self.log('开始替换：' + '，'.join([(f'主页插画 {self._home_name(a)} → {self._home_name(b)}' if parts == ('home',) else
+                                           f'{self._name(a)} → {self._name(b)}' + ('' if parts is None else f'（只替换 {len(parts)} 部分）'))
                                           for a, b, parts in swap_list(swaps)] + ([f'卡面异画 {len(art)} 张'] if art else [])
                                          + ([f'卡牌风格 {len(sty)} 张'] if sty else [])), 'info')
         return self._start_task('apply', '替换', lambda: self._do_apply(swaps))
@@ -640,6 +727,7 @@ class Backend:
         if clear_plan:
             with self.lock:
                 self.cfg['swaps'] = []
+                self.cfg['home_swaps'] = []
                 self.cfg['card_art'] = []
                 self.cfg['card_style'] = {}
                 self.cfg['card_quiet'] = []
@@ -656,7 +744,7 @@ class Backend:
         if self.demo:
             need = sorted(map(list, swaps)) != sorted(self.demo_applied)
             return need, ('替换方案有变化' if need else '没有变化')
-        if not swaps and not self._has_cards() and not self._applied():
+        if not swaps and not self._has_cards() and not self._applied_all():
             return False, '没有设置替换'
         return self.sw.needs_update(swaps)
 
@@ -666,7 +754,7 @@ class Backend:
 
     def check(self):
         self._require_game()
-        swaps = [tuple(s) for s in self.cfg.get('swaps', [])]
+        swaps = self._engine_swaps()
         need, why = self._needs_update(swaps)
         self._set_health(need, why)
         self.log(('需要更新：' if need else '检查完成：') + why, 'warn' if need else 'ok')
@@ -674,7 +762,7 @@ class Backend:
 
     def auto_check(self, allow_apply=True):
         """载入后自动检查替换是否仍然有效；开启了自动扫描时，需要就自动重新替换。"""
-        swaps = [tuple(s) for s in self.cfg.get('swaps', [])]
+        swaps = self._engine_swaps()
         if not self.sw:
             return
         try:
@@ -820,7 +908,7 @@ class Backend:
 
         def run():
             try:
-                info = updates.check(VERSION, f'SVWBSkinSwap/{VERSION}')
+                info = updates.check(VERSION, f'Shadowverse-Toolbox/{VERSION}')
                 info['time'] = time.time()
                 if info['newer']:
                     self.log(f'发现新版本 v{info["latest"]}（当前 v{VERSION}），点左上角的版本号即可自动更新', 'warn')
@@ -867,7 +955,7 @@ class Backend:
 
         def fn():
             new = exe + '.download'
-            updates.download_exe(info, new, f'SVWBSkinSwap/{VERSION}', prog)
+            updates.download_exe(info, new, f'Shadowverse-Toolbox/{VERSION}', prog)
             self._progress(1, 1, '下载完成，正在替换…')
             old = exe + '.old'
             try:
@@ -926,7 +1014,7 @@ class Backend:
 class Handler(BaseHTTPRequestHandler):
     backend: Backend = None
     web_dir: str = None
-    server_version = 'SVWBSkinSwap/' + VERSION
+    server_version = 'Shadowverse-Toolbox/' + VERSION
     protocol_version = 'HTTP/1.1'
 
     def log_message(self, fmt, *args):
@@ -979,6 +1067,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(b.state())
                 if path == '/api/skins':
                     return self._json(b.skins_payload())
+                if path == '/api/homes':
+                    return self._json(b.homes_payload())
                 if path == '/api/card_styles':
                     return self._json(b.card_styles_payload())
                 if path == '/api/cards':
@@ -1053,6 +1143,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.set_fps(bool(body.get('on'))))
             if path == '/api/options':
                 return self._json(b.set_options(body))
+            if path == '/api/home_swaps':
+                return self._json(b.set_home_swaps(body.get('pairs')))
             if path == '/api/card_style':
                 return self._json(b.set_card_style(body.get('styles'), body.get('keepVoice'), body.get('voice')))
             if path == '/api/card_art':

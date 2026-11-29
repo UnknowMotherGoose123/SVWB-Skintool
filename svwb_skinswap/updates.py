@@ -12,10 +12,11 @@ import re
 from contextlib import contextmanager
 from ctypes import wintypes
 
-REPO = 'UnknowMotherGoose123/SVWB-Skintool'
+REPO = 'UnknowMotherGoose123/Shadowverse-Toolbox'
 REPO_URL = f'https://github.com/{REPO}'
 RELEASES_URL = f'{REPO_URL}/releases'
 DOWNLOAD_PREFIX = f'{REPO_URL}/releases/download/'
+OLD_DOWNLOAD_PREFIX = 'https://github.com/UnknowMotherGoose123/SVWB-Skintool/releases/download/'   # 改名前的仓库
 
 _API_LATEST = f'https://api.github.com/repos/{REPO}/releases/latest'
 _API_LIST = f'https://api.github.com/repos/{REPO}/releases?per_page=30'
@@ -217,7 +218,7 @@ def release_notes(since, upto, user_agent, limit=6):
 
 
 def _allowed(url):
-    return url.lower().endswith('.exe') and url.startswith(DOWNLOAD_PREFIX)
+    return url.lower().endswith('.exe') and url.startswith((DOWNLOAD_PREFIX, OLD_DOWNLOAD_PREFIX))
 
 
 def _download_one(url, info, dest, user_agent, progress):

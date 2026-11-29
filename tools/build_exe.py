@@ -1,7 +1,7 @@
 """打包成单个 exe：在项目根目录运行
     pip install -r requirements.txt pyinstaller
     python tools\\build_exe.py
-输出：dist\\影之诗WB换皮工具.exe
+输出：dist\\Shadowverse-Toolbox.exe
 """
 import os
 import shutil
@@ -36,7 +36,7 @@ def main():
             s.reconfigure(encoding='utf-8', errors='replace')
         except Exception:
             pass
-    build('影之诗WB换皮工具', 'SVWBSkinSwap', 'run_skinswap.py', [
+    build('Shadowverse-Toolbox', 'ShadowverseToolbox', 'run_skinswap.py', [
         '--add-data', os.path.join(ROOT, 'svwb_skinswap', 'web') + os.pathsep + 'svwb_skinswap/web',
         '--collect-all', 'UnityPy',
         '--collect-all', 'texture2ddecoder',
