@@ -82,8 +82,18 @@
       </label>
       <button class="btn btn-ghost" id="btnCheck" type="button" title="游戏更新后，检查替换是否仍然有效"><svg class="ico"><use href="#i-refresh"/></svg>检查替换</button>
       <button class="btn btn-ghost" id="btnLog" type="button"><svg class="ico"><use href="#i-log"/></svg>日志<span class="count" id="logBadge" hidden>0</span></button>
+      <button class="btn btn-ghost only-phone" id="btnHelp" type="button">使用说明</button>
     </div>
   </header>
+
+  <!-- 手机竖屏：顶部固定显示当前替换方案和「应用」按钮（电脑上不显示） -->
+  <div class="mbar" id="mbar">
+    <div class="mbar-text">
+      <b>替换方案</b><span id="mbarState"></span>
+      <div class="mbar-plan" id="mbarPlan">还没有替换方案</div>
+    </div>
+    <button class="btn btn-gold" id="mbarApply" type="button"><svg class="ico"><use href="#i-bolt"/></svg><span id="mbarApplyText">应用</span></button>
+  </div>
 
   <div class="banner banner-danger" id="bannerRunning" hidden>
     <svg class="ico"><use href="#i-game"/></svg>
@@ -138,6 +148,11 @@
     <!-- ---------- 右：替换舞台 ---------- -->
     <aside class="stage" aria-label="替换设置">
       <div class="stage-scroll">
+        <!-- 手机：第 3 页（确认页）的标题栏，电脑上不显示 -->
+        <div class="mreview-head">
+          <button class="btn btn-ghost btn-sm" id="mBack" type="button"><svg class="ico"><use href="#i-arrow"/></svg>返回选皮肤</button>
+          <span class="mreview-title">第 3 步：确认这一组和替换方案</span>
+        </div>
         <div class="slots">
           <button class="slot slot-a is-active" id="slotA" type="button" data-slot="a">
             <span class="slot-tag">我拥有的皮肤</span>
@@ -176,6 +191,7 @@
           <button class="btn btn-violet btn-block" id="btnAdd" type="button"><svg class="ico"><use href="#i-plus"/></svg>加入替换方案</button>
         </div>
         <div class="preview-loading card" id="previewLoading" hidden><div class="spinner"></div>正在分析会替换哪些资源…</div>
+        <button class="btn btn-ghost btn-block mmore" id="mMore" type="button"><svg class="ico"><use href="#i-plus"/></svg>再选一组</button>
       </div>
 
       <div class="stage-actions">
@@ -376,6 +392,24 @@
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="homeClear" type="button">全部清空</button>
       </div>
+    </div>
+  </div>
+
+  <!-- 手机版使用说明（顶部「使用说明」按钮；手机上第一次打开时自动弹出） -->
+  <div class="overlay" id="helpOverlay" hidden>
+    <div class="dialog dialog-help" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+      <h2 id="helpTitle">使用说明</h2>
+      <ol class="help-list">
+        <li><b>准备</b>：游戏要登录过、资源下载完。工具靠 Shizuku 读写游戏文件，手机重启后要先打开 Shizuku 重新启动它。</li>
+        <li><b>换皮肤</b>（「主战者换皮」）：① 点选你拥有的皮肤（游戏里装备的那个）→ ② 点选想显示成的皮肤 → ③ 在确认页看这一组会替换哪些部分，点「加入替换方案」。点「再选一组」可以继续加。</li>
+        <li><b>其它功能</b>：卡面异画、卡牌风格、卡面互换、主页插画在顶部选项卡里设置，改动会自动保存。</li>
+        <li><b>应用</b>：先<b>完全退出游戏</b>（在最近任务里把游戏划掉），再点顶部的「应用」，等进度走完再打开游戏。</li>
+        <li><b>还原</b>：点顶部的「替换方案」进确认页，最下面有「全部还原」，所有改过的文件都会原样恢复。</li>
+        <li><b>游戏更新后</b>：更新可能把替换覆盖掉，打开工具点「检查替换」，需要的话再点「应用」。</li>
+        <li><b>120 帧</b>：打开开关后重新打开游戏，在游戏设置里把帧率选成 120（屏幕要支持 120Hz）。</li>
+      </ol>
+      <p class="help-note">只改你手机上的显示，对手看到的仍是你实际拥有的皮肤。第一次用建议先换一组主页插画试试。非官方工具，使用风险自负。</p>
+      <div class="dialog-actions"><button class="btn btn-gold" id="helpClose" type="button">知道了</button></div>
     </div>
   </div>
 

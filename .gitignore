@@ -28,3 +28,9 @@ desktop.ini
 
 # 本机预览配置
 .claude/
+
+# 手机版：安装包、签名密钥（密钥只放在仓库外，绝不提交）
+*.apk
+*.jks
+*.keystore
+signing.properties

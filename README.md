@@ -12,6 +12,8 @@
 
 另外还有 120 帧开关、一键自动更新。
 
+**手机版（安卓）**：同一套功能也做成了手机 App（网易国服），见下面的[手机版](#手机版安卓)一节。
+
 > [!WARNING]
 > **非官方工具，与 Cygames 及游戏运营方无关。** 它只改你自己电脑上的游戏缓存文件，效果只有你自己看得到，对手和服务器看到的仍是你实际拥有的皮肤。修改客户端文件可能违反游戏的用户协议，**使用风险自负**。本仓库不包含任何游戏资源；请勿用它分发游戏资源或用于商业用途。
 
@@ -50,6 +52,21 @@
 
 目前在PC版的影之诗高清版已完成测试，运行无问题
 
+## 手机版（安卓）
+
+适用于网易国服的手机版影之诗（包名 `com.netease.yzs`），安卓 7 及以上。功能和电脑版一样：主战者换皮、卡面异画、卡牌风格、卡面互换、主页插画、120 帧。
+
+1. 手机上先装好游戏、登录，进游戏把资源下载完。
+2. 安装 [Shizuku](https://shizuku.rikka.app/)，打开它并用「无线调试」启动（手机重启后要重新启动一次）。普通 App 读写不了 `Android/data` 下别的应用的文件，工具要靠 Shizuku 以 adb 的身份读写游戏缓存，**不需要 root**。
+3. 在 [Releases](../../releases) 下载 `Shadowverse-Toolbox-Android-*.apk` 安装，打开后按提示授权 Shizuku。
+4. 换皮分三步：点选你拥有的皮肤 → 点选想显示成的皮肤 → 在确认页看这一组和整个方案，加入方案。顶部一直显示当前方案，点「应用」生效。**替换和还原前要完全退出游戏。**
+
+和电脑版的区别：
+
+- 界面是竖屏排版；不需要选游戏目录；没有自动更新，新版本请重新下载 APK 覆盖安装。
+- 来源视频比原文件大时，手机版不会重新编码视频，这一项保持原样（其它照常替换）。
+- 游戏下载的热更新代码在 `Android/data/com.netease.yzs/files/Hotfix/Android/Release/`，卡面异画、主页插画语音和 120 帧的代码补丁改的是这一份（安装包里自带的那份改不了，游戏优先用下载的新版）。
+
 ## 工作原理（简述）
 
 - **不动资源索引**：游戏的 `Persistent/meta`（SQLite）一旦被改，游戏会认为缓存损坏，要求重新下载约 30GB 资源。所以工具**只读** meta，所有改动都是把新内容写进目标皮肤原有的缓存文件，文件大小保持不变。
@@ -86,6 +103,15 @@ python tools\build_exe.py
 
 输出在 `dist\`。推送 `v*` 形式的标签（例如 `v2.0.0`）后，GitHub Actions 会自动打包，并把 exe 附到对应的 Release 上，见 `.github/workflows/build.yml`。
 
+手机版 App 在 `android/` 目录（Gradle 工程，Java + 内嵌 Python 的 [Chaquopy](https://chaquo.com/chaquopy/)）：需要 JDK 17、Android SDK（android-36、NDK 29、cmake 3.31）和一份 Python 3.13（打包时 Chaquopy 用来编译 Python 代码，路径写在 `android/app/build.gradle.kts` 的 `buildPython` 里）。电脑版的 `svwb_skinswap` 会原样打进 App；手机上缺的几个本地库（ASTC/ETC 贴图编解码）由 `android/native/` 编成 `libsvtex.so`，`android/app/src/main/python/` 里有同名的兼容模块。
+
+```powershell
+cd android
+gradle assembleDebug
+```
+
+正式版签名的密钥不在仓库里：`signing.properties`（`storeFile`、`storePassword`、`keyAlias`、`keyPassword`）默认放在 `E:\AndroidDev\keystore\`，也可以用环境变量 `SVTOOLBOX_SIGNING` 指定，没有它时 `assembleRelease` 只出未签名的包。工程路径里有中文时，安卓的编译工具会出错，可以先用 `subst` 映射成一个英文盘符再编译。
+
 自检（不开窗口，检查运行环境和打包是否完整）：
 
 ```powershell
@@ -104,7 +130,8 @@ svwb_skinswap/
   spine.py               Spine 4.2 二进制骨骼解析与改写
   wwise.py               Wwise 音频包（AKPK/BNK）事件改写
   master.py              主数据（MessagePack + LZ4）读写
-  hotfix.py              卡面异画用的游戏代码补丁（HybridCLR 程序集 View.bytes）
+  gamefs.py              游戏目录的读写（电脑版直接读写；手机版换成经 Shizuku 的实现）
+  hotfix.py              卡面异画、主页插画语音用的游戏代码补丁（HybridCLR 程序集 View.bytes）
   fps.py                 120 帧补丁（HybridCLR 程序集 Application.bytes / View.bytes）
   crypto.py              缓存文件的异或加解密
   winpick.py             Windows 原生“选择文件夹”对话框
@@ -113,6 +140,11 @@ svwb_skinswap/
 tools/
   build_exe.py           PyInstaller 打包脚本
   make_icon.py           生成程序图标
+android/                 手机版 App（Gradle 工程）
+  app/src/main/java/     界面外壳、Shizuku 文件服务（以 adb 身份读写游戏目录）
+  app/src/main/python/   手机版入口 svapp.py、经 Shizuku 的文件访问 svfs.py、贴图库兼容模块
+  native/                贴图编解码本地库 libsvtex.so（astcenc、texture2ddecoder、etcpak）
+  pyvendor/              打进 App 的纯 Python 依赖（UnityPy、tpk_ar、msgpack）
 ```
 
 ## 常见问题

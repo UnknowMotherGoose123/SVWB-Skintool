@@ -1,8 +1,6 @@
 """Per-file XOR obfuscation used by the game's asset cache (first 256 bytes are left plain)."""
 import struct
 
-import xxhash
-
 BASE_KEY = bytes.fromhex("532B4631E4A7B9473E7CFB")
 
 
@@ -28,5 +26,6 @@ def xor_file(data: bytes, e: int) -> bytes:
 
 def checksum(data: bytes) -> int:
     """meta.a.c column: signed xxh64 of the stored (encrypted) file."""
+    import xxhash          # 用到时才导入（手机版没有这个库，也用不到这个函数）
     v = xxhash.xxh64_intdigest(data)
     return v - (1 << 64) if v >= (1 << 63) else v

@@ -132,6 +132,7 @@ function onState(st) {
   const sig = JSON.stringify([st.plan, st.applied, st.dirty]);
   if (sig !== S.planSig) { S.planSig = sig; renderPlan(); renderGrid(); }
   renderActions(st);
+  renderMbar(st);
   renderCardArt(st);
   renderCardStyle(st);
   renderHomeBar(st);
@@ -370,14 +371,17 @@ function pick(id) {
       if (S.cls === 'all' || S.cls !== s.cls) { S.cls = s.cls; S.autoClass = true; renderClassBar(); }
       setActive('b');
       $('#gridWrap').scrollTop = 0;
+      scrollToEl($('.browser'));                 // 手机：回到列表顶部，开始第 2 步
     } else {
       setActive('a');
+      setMStep('review');                        // 手机：两边都有了，去确认页
     }
   } else {
     if (!s.downloaded) { toast('warn', '这个皮肤还没下载到本地', '先在游戏里查看一次该皮肤让它下载，再回来选择。'); return; }
     if (S.a === id) { toast('warn', '两侧不能是同一个皮肤', '请选一个不同的皮肤来显示。'); return; }
     S.b = id;
     renderGrid();
+    setMStep('review');                          // 手机：第 2 步选完，去确认页
   }
   renderSlots();
   loadPreview();
@@ -592,7 +596,18 @@ function addToPlan() {
   const plan = S.state.plan.filter((x) => x.target !== p.target).concat([item]);
   const A = S.byId.get(p.target), B = S.byId.get(p.source);
   const note = parts ? `（${partsSummary(parts)}）` : '';
-  savePlan(plan, ['已加入替换方案', `「${A ? A.name : p.target}」将显示为「${B ? B.name : p.source}」${note}。点「一键替换」生效。`]).then(renderPreview);
+  savePlan(plan, ['已加入替换方案', `「${A ? A.name : p.target}」将显示为「${B ? B.name : p.source}」${note}。`
+    + (isPhone() ? '点顶部的「应用」生效。' : '点「一键替换」生效。')]).then(() => {
+    renderPreview();
+    if (isPhone()) {
+      // 手机：留在确认页看方案；两侧清空，点「再选一组」回第 1 页
+      S.a = null; S.b = null;
+      renderSlots();
+      loadPreview();
+      setActive('a');
+      scrollToEl($('.stage'));
+    }
+  });
 }
 
 function renderPlan() {
@@ -645,6 +660,47 @@ function renderActions(st) {
   btn.disabled = disabled;
   $('#btnRevert').disabled = blocked || (!appliedN && !planN);
   $('#btnCheck').disabled = !st.game.ok || busy;
+}
+
+/* 手机竖屏：顶部固定的方案栏（电脑上 CSS 不显示它） */
+function isPhone() { return window.matchMedia('(max-width: 720px)').matches; }
+
+function renderMbar(st) {
+  const names = st.plan.map((x) => {
+    const A = S.byId.get(x.target), B = S.byId.get(x.source);
+    return `${A ? A.name : x.target}→${B ? B.name : x.source}`;
+  });
+  const extra = [
+    [(st.cardArt || []).length, '张卡面异画'], [Object.keys(st.cardStyle || {}).length, '张卡牌风格'],
+    [(st.cardFaces || []).length, '张卡面互换'], [(st.homeSwaps || []).length, '组主页插画'],
+  ].filter(([n]) => n).map(([n, t]) => `${n} ${t}`);
+  const parts = names.concat(extra);
+  $('#mbarPlan').textContent = parts.length ? parts.join('，') : '还没有替换方案，先在下面选皮肤';
+  const btn = $('#btnApply');
+  const state = $('#mbarState');
+  if (!parts.length) state.innerHTML = '';
+  else if (st.dirty) state.innerHTML = '<span class="wait">有未应用的修改</span>';
+  else state.innerHTML = '<span class="on">已生效</span>';
+  $('#mbarApply').disabled = btn.disabled;
+  $('#mbarApplyText').textContent = !parts.length && btn.disabled ? '应用'
+    : st.dirty ? '应用' : (st.health && st.health.need ? '重新替换' : '重新应用');
+}
+
+/* 手机换皮分三页：'pick'（第 1、2 步，只有列表）/ 'review'（第 3 步确认页，只有这一组、预览和方案）。
+   电脑上 CSS 不看这个属性，两栏照常同时显示。 */
+function setMStep(step) {
+  $('#app').dataset.mstep = step;
+  if (step === 'review') scrollToEl($('.stage'));
+}
+
+/* 手机上把某个区域滚到顶部方案栏下面 */
+function scrollToEl(el) {
+  if (!el || !isPhone()) return;
+  // 等这一轮重新渲染（换职业、刷新网格）完了再滚，不然位置会被布局变化打乱
+  setTimeout(() => {
+    const bar = $('#mbar').getBoundingClientRect().height || 0;
+    window.scrollTo({ top: Math.max(0, window.scrollY + el.getBoundingClientRect().top - bar - 8), behavior: 'auto' });
+  }, 30);
 }
 
 function renderTask(task) {
@@ -1269,8 +1325,31 @@ function bind() {
     const c = e.target.closest('.skin');
     if (c) pick(c.dataset.id);
   });
-  $('#slotA').addEventListener('click', () => setActive('a'));
-  $('#slotB').addEventListener('click', () => setActive('b'));
+  // 点某一侧：改选那一侧（手机上回到列表页重新选）
+  const reSlot = (k) => {
+    setActive(k);
+    if (isPhone()) { setMStep('pick'); scrollToEl($('.browser')); }
+  };
+  $('#slotA').addEventListener('click', () => reSlot('a'));
+  $('#slotB').addEventListener('click', () => reSlot('b'));
+  $('#mBack').addEventListener('click', () => { setMStep('pick'); scrollToEl($('.browser')); });
+  $('#btnHelp').addEventListener('click', () => { $('#helpOverlay').hidden = false; });
+  $('#helpClose').addEventListener('click', () => {
+    $('#helpOverlay').hidden = true;
+    try { localStorage.setItem('svHelpSeen', '1'); } catch (e) { /* 忽略 */ }
+  });
+  $('#mMore').addEventListener('click', () => {
+    S.a = null; S.b = null;
+    renderSlots();
+    loadPreview();
+    setActive('a');
+    setMStep('pick');
+    scrollToEl($('.browser'));
+  });
+  $('.mbar-text').addEventListener('click', () => {        // 点顶部方案栏：去确认页看方案
+    if ($('#app').dataset.tab !== 'skin') setTab('skin');
+    setMStep('review');
+  });
   $('#cats').addEventListener('click', (e) => {
     const all = e.target.closest('.cats-all');
     if (all && S.preview) {
@@ -1310,6 +1389,7 @@ function bind() {
     if ((e.key === 'Enter' || e.key === ' ') && e.target.classList.contains('plan-row')) { e.preventDefault(); e.target.click(); }
   });
   $('#btnApply').addEventListener('click', doApply);
+  $('#mbarApply').addEventListener('click', doApply);
   $('#btnRestoreMeta').addEventListener('click', async () => {
     try { onState(await api('/api/restore_meta', {})); } catch (e) { fail(e); }
   });
@@ -1490,6 +1570,10 @@ function bind() {
 loadPrefs();
 mountPanes();
 bind();
+$('#app').dataset.mstep = 'pick';
+try {
+  if (isPhone() && !localStorage.getItem('svHelpSeen')) $('#helpOverlay').hidden = false;   // 手机上第一次打开：先看说明
+} catch (e) { /* 忽略 */ }
 setActive('a');
 renderSkeleton();
 poll();

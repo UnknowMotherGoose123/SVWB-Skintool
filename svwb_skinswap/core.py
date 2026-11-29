@@ -34,6 +34,7 @@ from . import wwise  # noqa: E402
 from . import spine  # noqa: E402
 from . import usm  # noqa: E402
 from . import hotfix  # noqa: E402
+from . import gamefs  # noqa: E402   游戏目录的读写都经过它（手机版换成走 Shizuku 的实现）
 
 UnityPy.config.FALLBACK_UNITY_VERSION = "2022.3.0f1"
 
@@ -54,8 +55,8 @@ ASSET_PATTERNS = [re.compile(p) for p in (
     r'^Prefabs/UI/HomeIllustration/hi_\d+$',
     r'^UI/Home/utx_pict_Illustration_\d+$',
     r'^UI/ArtCollection/Textures/BG/bg_artcollection_home_illustration_\d+$',
-    r'^sound/Windows/d/[^/]+/(dx_btl|dx_fesbattle_button|dx_fesbattle_npc|dx_home)_\d+\.pck$',
-    r'^sound/Windows/f/(fx_evo|fx_mt_cl|bg_oneshot_home|bg_oneshot_home02|bg_loop_home)_\d+\.pck$',
+    r'^sound/(?:Windows|Android)/d/[^/]+/(dx_btl|dx_fesbattle_button|dx_fesbattle_npc|dx_home)_\d+\.pck$',
+    r'^sound/(?:Windows|Android)/f/(fx_evo|fx_mt_cl|bg_oneshot_home|bg_oneshot_home02|bg_loop_home)_\d+\.pck$',
 )]
 
 # 字幕/名字等文本标签
@@ -66,11 +67,11 @@ CLASS_NAMES = {0: '中立', 1: '精灵', 2: '皇家护卫', 3: '巫师', 4: '龙
 
 # 资源分类（预览和界面展示用），按顺序匹配
 HOME_ASSET = re.compile(r'^(Prefabs/UI/HomeIllustration/|UI/Home/utx_pict_Illustration_|'
-                        r'UI/ArtCollection/Textures/BG/bg_artcollection_home_illustration_|sound/Windows/d/[^/]+/dx_home_|'
-                        r'sound/Windows/f/(bg_oneshot_home|bg_oneshot_home02|bg_loop_home)_)')
+                        r'UI/ArtCollection/Textures/BG/bg_artcollection_home_illustration_|sound/(?:Windows|Android)/d/[^/]+/dx_home_|'
+                        r'sound/(?:Windows|Android)/f/(bg_oneshot_home|bg_oneshot_home02|bg_loop_home)_)')
 HOME_LABEL = ('HomeIllustMessageText_', 'HomeIllustrationName_')   # 主页台词、主页插画名字：归「主页插画」部分
 HOME_PREFAB = 'Prefabs/UI/HomeIllustration/hi_'
-HOME_BANK = re.compile(r'^sound/Windows/d/[^/]+/dx_home_(\d+)\.pck$')    # 主页插画语音包（游戏按插画 ID 加载）
+HOME_BANK = re.compile(r'^sound/(?:Windows|Android)/d/[^/]+/dx_home_(\d+)\.pck$')    # 主页插画语音包（游戏按插画 ID 加载）
 
 CATEGORIES = [
     ('home', '主页插画', HOME_ASSET),                 # 放最前：主页的图/语音/音效不算进其它分类
@@ -80,8 +81,8 @@ CATEGORIES = [
     ('evo_point', '进化点插图', re.compile(r'^UI/LeaderSkinFrame/utx_base_btl_evo_frame_')),
     ('battle_ui', '战斗界面', re.compile(r'^(UI/LeaderSkinFrame/utx_base_btl_leader_|UI/BattleLeaderSkinBG/|Battle/Textures/LeaderSkin(Low|/Mask))')),
     ('portrait', '头像与卡组', re.compile(r'^(UI/(ClassChar|Deck|LeaderSkinThumbnail|LeaderSkinHologram|Shop|ArtCollection)/|Card/Header/)')),
-    ('voice', '语音', re.compile(r'^sound/Windows/d/')),
-    ('sfx', '音效', re.compile(r'^sound/Windows/f/')),
+    ('voice', '语音', re.compile(r'^sound/(?:Windows|Android)/d/')),
+    ('sfx', '音效', re.compile(r'^sound/(?:Windows|Android)/f/')),
     ('other', '其他', re.compile(r'.')),
 ]
 
@@ -219,7 +220,7 @@ def frame_native(ra, rb, parts):
 IMAGE_PREFIXES = ('UI/', 'Card/', 'Battle/Textures/', 'Battle/BattleDungeon/', 'Sv2Warchess/')
 
 # 对战时按 BaseSkinId 加载的进化特效：改了主数据的 BaseSkinId 后，游戏直接用来源皮肤自己的这些资源
-BASE_ID_ASSET = re.compile(r'^(Battle/Effect/Prefab/cmn_high_evo_\d+_\d+|sound/Windows/f/fx_evo_\d+\.pck)$')
+BASE_ID_ASSET = re.compile(r'^(Battle/Effect/Prefab/cmn_high_evo_\d+_\d+|sound/(?:Windows|Android)/f/fx_evo_\d+\.pck)$')
 
 
 def model_bound(rows, deps, b):
@@ -262,7 +263,7 @@ def find_persistent(game_dir):
     cands = [game_dir, os.path.join(game_dir, 'Persistent')]
     cands += glob.glob(os.path.join(game_dir, '*_Data', 'Persistent'))
     for c in cands:
-        if os.path.isfile(os.path.join(c, 'meta')) and os.path.isdir(os.path.join(c, 'dat')):
+        if gamefs.FS.isfile(os.path.join(c, 'meta')) and gamefs.FS.isdir(os.path.join(c, 'dat')):
             return c
     return None
 
@@ -590,17 +591,14 @@ class SkinSwapper:
 
     def _connect(self):
         from pathlib import Path
-        con = sqlite3.connect(Path(self.meta).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
+        meta = gamefs.FS.local_path(self.meta, self.cache_dir)     # 手机版：拷一份到本地再打开
+        con = sqlite3.connect(Path(meta).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
         con.row_factory = sqlite3.Row
         return con
 
     def _rows(self, con=None):
         """meta 的资源表（只读）。按 meta 文件的修改时间/大小缓存，游戏改了 meta 才重新读。"""
-        try:
-            st = os.stat(self.meta)
-            key = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            key = None
+        key = gamefs.FS.stat_key(self.meta)
         cached = getattr(self, '_rows_cache', None)
         if con is None and key and cached and cached[0] == key:
             return cached[1]
@@ -616,8 +614,7 @@ class SkinSwapper:
         return rows
 
     def _file_ok(self, row):
-        p = self._path(row['h'])
-        return os.path.exists(p) and os.path.getsize(p) == row['l']
+        return gamefs.FS.getsize(self._path(row['h'])) == row['l']
 
     def _backup_path(self, h):
         return os.path.join(self.backup_dir, h)
@@ -631,9 +628,9 @@ class SkinSwapper:
         if rec and os.path.exists(bp) and os.path.getsize(bp) == row['l']:
             return xor_file(open(bp, 'rb').read(), row['e'])
         p = self._path(h)
-        if not os.path.exists(p) or os.path.getsize(p) != row['l']:
+        if gamefs.FS.getsize(p) != row['l']:
             return None
-        raw = open(p, 'rb').read()
+        raw = gamefs.FS.read(p)
         if rec and sha1(raw) == rec.get('new'):
             return None                         # 游戏里是本工具改过的版本，原版只在（已损坏的）备份里
         return xor_file(raw, row['e'])
@@ -652,10 +649,10 @@ class SkinSwapper:
         p, bp = self._path(h), self._backup_path(h)
         if h in self.state.get('files', {}) and os.path.exists(bp) and os.path.getsize(bp) != need:
             why = f'主数据的备份已损坏（备份 {os.path.getsize(bp)} 字节，应为 {need} 字节），游戏里那份是本工具改过的'
-        elif not os.path.exists(p):
+        elif gamefs.FS.getsize(p) < 0:
             why = f'游戏主数据文件还没下载（{p}）'
         else:
-            why = (f'游戏主数据文件和资源索引对不上（文件 {os.path.getsize(p)} 字节，索引记录 {need} 字节），'
+            why = (f'游戏主数据文件和资源索引对不上（文件 {gamefs.FS.getsize(p)} 字节，索引记录 {need} 字节），'
                    '通常是游戏刚更新、新数据还没下载完')
         try:
             if self.meta_status().get('broken'):
@@ -883,14 +880,18 @@ class SkinSwapper:
                     pass
         return [(p, st) for _, p, st in sorted(out, reverse=True)]
 
+    def _meta_local(self):
+        """当前 meta 的本地可读路径（电脑版就是游戏里那份；手机版是拷到本地的副本）。"""
+        return gamefs.FS.local_path(self.meta, self.cache_dir)
+
     def backup_meta_if_healthy(self):
         try:
-            if not self.meta_stats(self.meta)['healthy']:
+            if not self.meta_stats(self._meta_local())['healthy']:
                 return False
             os.makedirs(self.backup_dir, exist_ok=True)
             dst = os.path.join(self.backup_dir, 'meta.good')
             tmp = dst + '.tmp'
-            shutil.copyfile(self.meta, tmp)
+            gamefs.FS.copy_out(self.meta, tmp)
             os.replace(tmp, dst)
             return True
         except Exception:
@@ -899,7 +900,7 @@ class SkinSwapper:
     def meta_status(self):
         """{'broken': 游戏是否把索引重置了, 'needGb', 'canRestore'}"""
         try:
-            cur = self.meta_stats(self.meta)
+            cur = self.meta_stats(self._meta_local())
         except Exception as ex:
             return {'broken': True, 'needGb': 0, 'canRestore': bool(self._meta_backups()), 'error': str(ex)}
         if cur['healthy']:
@@ -913,28 +914,26 @@ class SkinSwapper:
             raise RuntimeError('没有找到可用的索引备份')
         src, st = backs[0]
         os.makedirs(self.backup_dir, exist_ok=True)
-        shutil.copyfile(self.meta, os.path.join(self.backup_dir, f'meta.before-restore-{time.strftime("%Y%m%d-%H%M%S")}'))
-        tmp = self.meta + '.svwbtmp'
-        shutil.copyfile(src, tmp)
-        os.replace(tmp, self.meta)
-        con = sqlite3.connect(self.meta, timeout=30)
+        gamefs.FS.copy_out(self.meta, os.path.join(self.backup_dir, f'meta.before-restore-{time.strftime("%Y%m%d-%H%M%S")}'))
+        # 先在本地副本上改好，再整个替换游戏里的 meta
+        work = os.path.join(self.backup_dir, 'meta.restore.tmp')
+        shutil.copyfile(src, work)
+        con = sqlite3.connect(work, timeout=30)
         try:
             bad = []
             for i, h, l in con.execute('select i,h,l from a where s=1 and h<>""'):
-                p = self._path(h)
-                try:
-                    if os.path.getsize(p) == l or (h in self.state.get('files', {})):
-                        continue
-                except OSError:
-                    pass
+                if gamefs.FS.getsize(self._path(h)) == l or (h in self.state.get('files', {})):
+                    continue
                 bad.append(i)
             if bad:
                 con.executemany('update a set s=0 where i=?', [(i,) for i in bad])
                 con.commit()
         finally:
             con.close()
+        gamefs.FS.copy_in(work, self.meta)
+        os.remove(work)
         self._rows_cache = None
-        now = self.meta_stats(self.meta)
+        now = self.meta_stats(self._meta_local())
         return {'from': src, 'done': now['done'], 'total': now['total'], 'needGb': now['needGb'], 'fixed': len(bad)}
 
     # ------------------------------------------------------------ revert
@@ -949,13 +948,11 @@ class SkinSwapper:
         for h, rec in list(self.state.get('files', {}).items()):
             p, bp = self._path(h), self._backup_path(h)
             try:
-                cur = open(p, 'rb').read() if os.path.exists(p) else None
+                cur = gamefs.FS.read(p) if gamefs.FS.getsize(p) >= 0 else None
             except OSError:
                 cur = None
             if cur is not None and sha1(cur) == rec['new'] and os.path.exists(bp):
-                tmp = p + '.svwbtmp'
-                shutil.copyfile(bp, tmp)
-                os.replace(tmp, p)
+                gamefs.FS.copy_in(bp, p)
                 reverted += 1
             else:
                 skipped += 1
@@ -1058,11 +1055,8 @@ class SkinSwapper:
             for h, (name, enc) in files.items():
                 p, bp = self._path(h), self._backup_path(h)
                 if not os.path.exists(bp):
-                    shutil.copyfile(p, bp)
-                tmp = p + '.svwbtmp'
-                with open(tmp, 'wb') as fp:
-                    fp.write(enc)
-                os.replace(tmp, p)
+                    gamefs.FS.copy_out(p, bp)
+                gamefs.FS.write_atomic(p, enc)
                 written[h] = {'name': name, 'new': sha1(enc)}
         finally:
             self.state = {'engine': 'inplace', 'files': written, 'applied': [swap_record(*s) for s in swaps],
@@ -1902,11 +1896,7 @@ class SkinSwapper:
 
     def _deps(self):
         """{资源名: {它依赖的资源名}}（只读 meta 的 r 表；和 _rows 一样按 meta 文件缓存）。"""
-        try:
-            st = os.stat(self.meta)
-            key = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            key = None
+        key = gamefs.FS.stat_key(self.meta)
         cached = getattr(self, '_deps_cache', None)
         if key and cached and cached[0] == key:
             return cached[1]
@@ -1990,7 +1980,7 @@ class SkinSwapper:
         for h, rec in self.state.get('files', {}).items():
             p = self._path(h)
             try:
-                cur = open(p, 'rb').read()
+                cur = gamefs.FS.read(p)
             except OSError:
                 return True, f'游戏更新替换了已改的资源（{rec["name"]}）'
             if sha1(cur) != rec['new']:

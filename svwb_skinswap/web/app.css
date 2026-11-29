@@ -604,3 +604,93 @@ img { user-select: none; -webkit-user-drag: none; }
 .home-pair .face-vo.off { color: var(--text3); text-decoration: line-through; }
 .face-opts label.is-off { opacity: .4; cursor: not-allowed; }
 .face-tile .face-hp { position: absolute; top: 4px; right: 4px; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; color: #2a1a00; background: linear-gradient(180deg, var(--gold-hi), var(--gold)); }
+
+/* 手机顶部的方案栏：电脑上不显示，窄屏规则里打开 */
+.mbar {
+  display: none; position: sticky; top: 0; z-index: 20; align-items: center; gap: 10px; padding: 8px 12px;
+  border-bottom: 1px solid var(--line); background: rgba(12, 12, 22, .96); backdrop-filter: blur(8px);
+}
+.mbar-text { flex: 1; min-width: 0; font-size: 12px; color: var(--text3); }
+.mbar-text b { color: var(--text); font-size: 13px; margin-right: 6px; }
+.mbar-text .on { color: var(--gold); }
+.mbar-text .wait { color: var(--warn); }
+.mbar-plan { margin-top: 2px; color: var(--text2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mbar .btn { flex: none; height: 40px; padding: 0 14px; }
+
+.mbar-text { cursor: pointer; }
+/* 手机换皮第 3 页（确认页）专用的元素：电脑上不显示 */
+.mreview-head, .mmore { display: none; }
+.mreview-head { align-items: center; gap: 10px; }
+.mreview-head .ico { transform: rotate(180deg); }
+.mreview-title { font-size: 13px; font-weight: 700; color: var(--gold-hi); }
+
+/* 只在手机上显示的元素、使用说明 */
+.only-phone { display: none; }
+.help-list { margin: 0 0 12px; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; font-size: 13px; line-height: 1.6; color: var(--text2); }
+.help-list b { color: var(--text); }
+.help-note { margin: 0; font-size: 12px; color: var(--text3); line-height: 1.6; }
+
+/* ============================== 手机竖屏（窄屏，手机版 App 用） ============================== */
+@media (max-width: 720px) {
+  html, body { height: auto; }
+  body { overflow-x: hidden; overflow-y: auto; }
+  .mbar { display: flex; }
+  .app { height: auto; min-height: 100vh; }
+  .topbar { height: auto; flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
+  .brand-text, #demoBadge { display: none; }
+  .brand-icon { width: 30px; height: 30px; }
+  .dir-chip { flex: 1 1 0; max-width: none; height: 32px; }
+  .tabs { order: 10; width: 100%; overflow-x: auto; scrollbar-width: none; }
+  .tabs::-webkit-scrollbar { display: none; }
+  .tab { flex: none; padding: 0 12px; }
+  .top-actions { order: 11; width: 100%; margin-left: 0; flex-wrap: wrap; gap: 4px; }
+  .top-actions .switch { height: 32px; padding: 0 6px; }
+  .top-actions .btn { height: 32px; padding: 0 10px; }
+  .banner { padding: 8px 12px; flex-wrap: wrap; }
+  .banner .btn { margin-left: 0; }
+
+  .main { display: flex; flex-direction: column; gap: 12px; padding: 10px 10px 16px; }
+  .browser { gap: 10px; }
+  .browser-head { flex-direction: column; align-items: stretch; gap: 8px; }
+  .picking { height: 36px; font-size: 13px; }
+  .search { width: 100%; }
+  .classbar { flex-wrap: nowrap; overflow-x: auto; gap: 6px; scrollbar-width: none; }
+  .classbar::-webkit-scrollbar { display: none; }
+  .cchip { flex: none; height: 34px; padding: 0 10px 0 8px; }
+  .quickbar { flex-wrap: wrap; }
+  .grid-wrap { flex: none; max-height: 62vh; margin-right: 0; padding-right: 0; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 8px; }
+
+  .stage { overflow: visible; }
+  .stage-scroll { overflow: visible; padding: 12px; }
+  .slot { height: 180px; }
+  .stage-actions { padding: 12px; }
+  .plan-list { max-height: none; }
+  .plan-row { grid-template-columns: 32px minmax(0, 1fr) 14px 32px minmax(0, 1fr) auto 24px; gap: 6px; padding: 6px; }
+  .plan-row .av { width: 32px; height: 32px; }
+
+  .pane .dialog { height: auto; padding: 14px 12px; border-radius: 12px; }
+  .pane .card-list, .pane .style-list, .pane .home-grid, .pane .face-grid { flex: none; max-height: 62vh; }
+  .card-list { grid-template-columns: 1fr; }
+  .card-tools { flex-wrap: wrap; }
+  .style-card { flex-wrap: wrap; }
+  .style-card .nm { width: 100%; }
+  .home-pick { flex-wrap: wrap; }
+  .home-slot { flex: 1 1 40%; }
+  .home-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
+  .face-grid { grid-template-columns: repeat(auto-fill, minmax(88px, 1fr)); }
+
+  .overlay { padding: 10px; }
+  .dialog { padding: 18px 16px; max-height: calc(100vh - 20px); }
+  .logdrawer { left: 8px; right: 8px; bottom: 8px; height: 55vh; }
+  .task { position: fixed; }
+  .toasts { top: auto; bottom: 12px; left: 10px; right: 10px; }
+  .toast { width: auto; }
+  .only-phone { display: inline-flex; }
+
+  /* 换皮分三页：选自己的 → 选想显示的（这两页只有列表）→ 确认页（只有这一组、预览和方案） */
+  .app[data-tab="skin"]:not([data-mstep="review"]) .stage { display: none; }
+  .app[data-tab="skin"][data-mstep="review"] .browser { display: none; }
+  .app[data-tab="skin"][data-mstep="review"] .mreview-head { display: flex; }
+  .app[data-tab="skin"][data-mstep="review"] .mmore { display: flex; }
+}

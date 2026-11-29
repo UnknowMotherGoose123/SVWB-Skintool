@@ -19,6 +19,11 @@ import shutil
 import struct
 import time
 
+try:
+    from . import gamefs        # 游戏目录的读写（手机版走 Shizuku）
+except ImportError:             # 被当成单独脚本加载时
+    import gamefs
+
 KEY = 0x5A
 NKEY = 10
 TARGETS = ('Application', 'View')
@@ -382,7 +387,17 @@ def to_60(name, plain):
 
 
 # ------------------------------------------------------------------ 游戏目录与热更新副本
+ANDROID_REL = os.path.join('Hotfix', 'Android', 'Release')
+
+
+def is_android(game_dir):
+    """手机版：game_dir 是 Android/data/com.netease.yzs/files，代码副本在它下面的 Hotfix/Android/Release。"""
+    return bool(game_dir) and gamefs.FS.isfile(os.path.join(game_dir, ANDROID_REL, 'Application.bytes'))
+
+
 def data_dir(game_dir):
+    if is_android(game_dir):
+        return game_dir
     if not game_dir or not os.path.isdir(game_dir):
         raise PatchError('游戏目录不存在')
     for name in sorted(os.listdir(game_dir)):
@@ -393,12 +408,14 @@ def data_dir(game_dir):
 
 
 def hotfix_dir(game_dir):
+    if is_android(game_dir):
+        return os.path.join(game_dir, ANDROID_REL)
     return os.path.join(data_dir(game_dir), 'StreamingAssets', 'Hotfix', 'Release')
 
 
-def _version(path):
+def _version(path, name='version_windows.txt'):
     try:
-        txt = open(os.path.join(path, 'version_windows.txt'), encoding='utf-8-sig').read().strip()
+        txt = gamefs.FS.read(os.path.join(path, name)).decode('utf-8-sig').strip()
         return tuple(int(x) for x in txt.split('.'))
     except Exception:
         return ()
@@ -409,6 +426,11 @@ def hotfix_copies(game_dir):
     base：安装包自带的 StreamingAssets/Hotfix/Release；
     patch：游戏下载热更新后拷出来的 …/Hotfix/Windows/Release（现在在 StreamingAssets 下，老版本在 LocalLow 下）。
     游戏启动时：补丁目录版本号比 base 新就加载补丁目录，否则加载 base。active 标出实际加载的那份。"""
+    if is_android(game_dir):
+        # 安装包里自带的那份在 APK 里改不了；游戏下载的新版拷在这里，版本比自带的新，游戏用的就是它
+        p = os.path.join(game_dir, ANDROID_REL)
+        return [{'path': os.path.normpath(p), 'kind': 'patch', 'version': _version(p, 'version_android.txt'),
+                 'active': True}]
     data = data_dir(game_dir)
     cands = [('base', os.path.join(data, 'StreamingAssets', 'Hotfix', 'Release')),
              ('patch', os.path.join(data, 'StreamingAssets', 'Hotfix', 'Windows', 'Release'))]
@@ -421,7 +443,7 @@ def hotfix_copies(game_dir):
         pass
     out = []
     for kind, p in cands:
-        if all(os.path.isfile(os.path.join(p, n + '.bytes')) for n in TARGETS):
+        if all(gamefs.FS.isfile(os.path.join(p, n + '.bytes')) for n in TARGETS):
             out.append({'path': os.path.normpath(p), 'kind': kind, 'version': _version(p)})
     base_v = out[0]['version']
     newer = [c for c in out if c['kind'] == 'patch' and c['version'] > base_v]
@@ -511,7 +533,14 @@ def _save_manifest(m):
 
 
 def _read(path):
-    return open(path, 'rb').read()
+    """读游戏里的代码文件。"""
+    return gamefs.FS.read(path)
+
+
+def _read_local(path):
+    """读本工具自己的备份。"""
+    with open(path, 'rb') as fp:
+        return fp.read()
 
 
 def _copy_state(c):
@@ -543,10 +572,7 @@ def status(game_dir):
 
 
 def _write(path, data):
-    tmp = path + '.fps120tmp'
-    with open(tmp, 'wb') as f:
-        f.write(data)
-    os.replace(tmp, path)
+    gamefs.FS.write_atomic(path, data)
 
 
 def _label(c):
@@ -579,7 +605,7 @@ def enable_120(game_dir, log=print):
     for c, n, path, enc, new_enc in plan:          # 全部算好、校验通过之后才写
         bak = os.path.join(DATA_DIR, f'{n}.{sha1(enc)[:12]}.bytes')
         if not os.path.exists(bak):
-            shutil.copy2(path, bak)
+            gamefs.FS.copy_out(path, bak)
         _write(path, new_enc)
         man[path] = {'orig_sha1': sha1(enc), 'new_sha1': sha1(new_enc), 'backup': bak,
                      'time': time.strftime('%Y-%m-%d %H:%M:%S')}
@@ -609,8 +635,8 @@ def restore_60(game_dir, log=print):
             info = man.get(path) or (man.get(n) if c['kind'] == 'base' else None) or {}
             bak = info.get('backup')
             if (info.get('new_sha1') == sha1(enc) and bak and os.path.exists(bak)
-                    and sha1(_read(bak)) == info.get('orig_sha1')):
-                _write(path, _read(bak))
+                    and sha1(_read_local(bak)) == info.get('orig_sha1')):
+                _write(path, _read_local(bak))
                 log(f'[{_label(c)}] {n}：已用备份还原成原版')
             else:
                 new_plain = to_60(n, plain)

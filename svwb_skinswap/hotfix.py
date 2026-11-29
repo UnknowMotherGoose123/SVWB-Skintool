@@ -16,6 +16,8 @@ CardUtils.ConvertStarterFullArtToNormalFullArt：原逻辑只有初始卡组的�
 import os
 import struct
 
+from . import gamefs      # 游戏目录的读写（手机版走 Shizuku）
+
 KEY = 0x5A
 NKEY = 10
 TYPE_NS, TYPE_NAME = 'Wizard2.View', 'CardUtils'
@@ -290,9 +292,11 @@ def analyze(raw):
 
 
 def copies(data_dir):
-    """所有 View.bytes 副本：安装包自带、StreamingAssets 补丁目录、LocalLow 补丁目录（老版本）。"""
+    """所有 View.bytes 副本：安装包自带、StreamingAssets 补丁目录、LocalLow 补丁目录（老版本）；
+    手机版只有游戏下载后拷出来的 files/Hotfix/Android/Release（安装包里那份改不了，游戏优先用下载的新版）。"""
     cands = [os.path.join(data_dir, 'StreamingAssets', 'Hotfix', 'Release'),
-             os.path.join(data_dir, 'StreamingAssets', 'Hotfix', 'Windows', 'Release')]
+             os.path.join(data_dir, 'StreamingAssets', 'Hotfix', 'Windows', 'Release'),
+             os.path.join(data_dir, 'files', 'Hotfix', 'Android', 'Release')]
     try:
         with open(os.path.join(data_dir, 'app.info'), encoding='utf-8') as fp:
             company, product = [x.strip() for x in fp.read().split('\n')[:2]]
@@ -301,27 +305,23 @@ def copies(data_dir):
                                       'Hotfix', 'Windows', 'Release'))
     except Exception:
         pass
-    return [os.path.normpath(os.path.join(p, 'View.bytes')) for p in cands if os.path.isfile(os.path.join(p, 'View.bytes'))]
+    return [os.path.normpath(os.path.join(p, 'View.bytes')) for p in cands
+            if gamefs.FS.isfile(os.path.join(p, 'View.bytes'))]
 
 
 def _write_at(path, edits):
     """edits：[(偏移, 字节)]，一次写回。"""
-    with open(path, 'rb') as fp:
-        raw = bytearray(fp.read())
+    raw = bytearray(gamefs.FS.read(path))
     for off, data in edits:
         raw[off:off + len(data)] = data
-    tmp = path + '.svwbtmp'
-    with open(tmp, 'wb') as fp:
-        fp.write(raw)
-    os.replace(tmp, path)
+    gamefs.FS.write_atomic(path, bytes(raw))
 
 
 def status(data_dir):
     out = []
     for p in copies(data_dir):
         try:
-            with open(p, 'rb') as fp:
-                info = analyze(fp.read())
+            info = analyze(gamefs.FS.read(p))
         except Exception as ex:
             info = {'state': 'unknown', 'why': str(ex), 'points': [], 'home': 'unknown', 'home_point': None}
         out.append({'path': p, **info})
@@ -358,8 +358,7 @@ def revert(rec):
         if isinstance(items, dict):            # v2.1.5 早期的记录：一份一个补丁点
             items = [items]
         try:
-            with open(p, 'rb') as fp:
-                raw = fp.read()
+            raw = gamefs.FS.read(p)
             edits = [(r['off'], bytes.fromhex(r['orig'])) for r in items
                      if raw[r['off']:r['off'] + len(bytes.fromhex(r['new']))] == bytes.fromhex(r['new'])]
             if edits:
