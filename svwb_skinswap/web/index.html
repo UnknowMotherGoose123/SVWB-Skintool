@@ -51,7 +51,6 @@
         <div class="brand-title">影之诗工具箱</div>
         <div class="brand-sub">SHADOWVERSE · WORLDS BEYOND</div>
       </div>
-      <button id="verChip" class="ver-chip" type="button" title="检查 GitHub 上有没有新版本"><span class="ver-dot"></span><span id="verText">v—</span></button>
       <span id="demoBadge" class="badge badge-demo" hidden>演示模式</span>
     </div>
 
@@ -59,6 +58,7 @@
       <button class="tab on" type="button" data-tab="skin">主战者换皮</button>
       <button class="tab" type="button" data-tab="art">卡面异画<i class="tab-dot" id="dotArt" hidden></i></button>
       <button class="tab" type="button" data-tab="style">卡牌风格<i class="tab-dot" id="dotStyle" hidden></i></button>
+      <button class="tab" type="button" data-tab="face">卡面互换<i class="tab-dot" id="dotFace" hidden></i></button>
       <button class="tab" type="button" data-tab="home">主页插画<i class="tab-dot" id="dotHome" hidden></i></button>
     </nav>
 
@@ -195,6 +195,10 @@
           <div class="cardart-text"><b>卡牌风格</b><span id="cardStyleSum">把卡显示成联动、Q 版等其它卡牌风格</span></div>
           <button class="btn btn-ghost btn-sm" id="btnCardStyle" type="button" data-goto="style">去设置</button>
         </div>
+        <div class="cardart-bar" id="faceBar">
+          <div class="cardart-text"><b>卡面互换</b><span id="faceSum">把任意一张卡显示成另一张卡的卡面</span></div>
+          <button class="btn btn-ghost btn-sm" id="btnFace" type="button" data-goto="face">去设置</button>
+        </div>
         <div class="cardart-bar" id="homeBar">
           <div class="cardart-text"><b>主页插画</b><span id="homeSum">把你装备的主页插画显示成其它任意一张</span></div>
           <button class="btn btn-ghost btn-sm" id="btnHome" type="button" data-goto="home">去设置</button>
@@ -202,6 +206,7 @@
         <button class="btn btn-gold btn-lg" id="btnApply" type="button"><svg class="ico"><use href="#i-bolt"/></svg><span id="applyText">一键替换</span></button>
         <button class="btn btn-danger-ghost" id="btnRevert" type="button"><svg class="ico"><use href="#i-undo"/></svg>全部还原</button>
         <p class="fineprint">只在你的电脑上生效，对手看到的仍是你实际装备的皮肤。替换或还原前请先完全退出游戏。</p>
+        <div class="ver-row"><span>当前版本</span><button id="verChip" class="ver-chip" type="button" title="检查 GitHub 上有没有新版本"><span class="ver-dot"></span><span id="verText">v—</span></button></div>
       </div>
 
       <div class="task" id="task" hidden>
@@ -317,6 +322,36 @@
       <div class="style-list" id="styleList"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌风格…</div></div>
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="styleClear" type="button">全部恢复原版</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 卡面互换 ================= -->
+  <div class="overlay" id="faceOverlay" hidden>
+    <div class="dialog dialog-cards dialog-home dialog-face" role="dialog" aria-modal="true" aria-labelledby="faceTitle">
+      <h2 id="faceTitle">卡面互换</h2>
+      <p class="dialog-sub">先点要换卡面的卡，再点想显示成的那张。普通版、闪卡版都会换，进化后的卡面也跟着换；卡牌的效果、名字、数值都不变，只改你电脑上的显示。随从要换成同样有进化卡面的卡（随从或部分护符），法术、护符可以换成任何卡。标着「异画」的卡有动态异画，选它当来源时可以连人物动画和异画的入场立绘一起换（会改一处游戏代码，「全部还原」时一起恢复）。同一张卡也选了「卡面异画」或「卡牌风格」时以那两个为准。改动自动保存，点右边的「一键替换」生效。</p>
+      <div class="home-pick">
+        <button type="button" class="home-slot" id="faceSlotA" data-slot="a"><small>要换卡面的卡</small><b>点下面的卡</b></button>
+        <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
+        <button type="button" class="home-slot" id="faceSlotB" data-slot="b"><small>显示成</small><b>点下面的卡</b></button>
+        <div class="face-opts">
+          <label title="连来源卡的语音一起换；不勾 = 只换卡面，保留这张卡原来的语音"><input type="checkbox" id="faceVoice" checked>语音也换</label>
+          <label title="同时加一组反方向的：两张卡互相显示成对方的卡面"><input type="checkbox" id="faceBoth">双向互换</label>
+          <label id="faceFoilLbl" title="来源卡有动态异画时：显示成它的异画，带人物动画和异画专属的入场立绘"><input type="checkbox" id="faceFoil" checked>用异画</label>
+        </div>
+        <button type="button" class="btn btn-gold btn-sm" id="faceAdd" disabled>加入</button>
+      </div>
+      <div class="home-pairs" id="facePairs"></div>
+      <div class="card-tools">
+        <input id="faceSearch" type="text" placeholder="搜索卡名" spellcheck="false">
+        <select id="faceClass" class="face-class"><option value="">全部职业</option></select>
+        <label class="style-only"><input type="checkbox" id="faceToken">含衍生卡</label>
+        <span class="card-count" id="faceCount"></span>
+      </div>
+      <div class="home-grid face-grid" id="faceGrid"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌…</div></div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="faceClear" type="button">全部清空</button>
       </div>
     </div>
   </div>

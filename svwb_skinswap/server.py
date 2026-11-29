@@ -21,11 +21,11 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import fps, updates
-from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, norm_styles, swap_list, swap_record, PART_KEYS
+from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, norm_faces, norm_styles, swap_list, swap_record, PART_KEYS
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗工具箱'
-VERSION = '2.3.0'
+VERSION = '2.3.1'
 PREFERRED_PORT = 47321
 CLS_RANK = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 99: 8, 0: 9}
 # 显式指定 MIME，避免 Windows 注册表把 .js/.css 映射错导致页面加载失败
@@ -278,6 +278,7 @@ class Backend:
                           or sorted(self._card_art()) != sorted(self._card_art_applied())
                           or self._card_style() != self._card_style_applied()
                           or self._card_quiet() != self._card_quiet_applied()
+                          or self._card_faces() != self._card_faces_applied()
                           or (self.sw.keepvoice_effective() if self.sw and not self.demo else [])
                           != (sorted(map(int, self.sw.state.get('card_style_keepvoice') or [])) if self.sw and not self.demo else [])
                           or bool(self.sw and not self.demo and self.sw.logic_stale())),
@@ -291,6 +292,8 @@ class Backend:
                 'homeApplied': [{'target': a, 'source': b} for a, b in self._home_applied()],
                 'cardStyleKeepVoice': [int(c) for c in self.cfg.get('card_style_keepvoice') or []],
                 'cardStyleVoice': self.cfg.get('card_style_voice', True) is not False,
+                'cardFaces': [{'target': a, 'source': b, 'voice': v, 'foil': f} for a, b, v, f in self._card_faces()],
+                'cardFacesApplied': [{'target': a, 'source': b, 'voice': v, 'foil': f} for a, b, v, f in self._card_faces_applied()],
                 'skins': {'ver': self.skins_ver, 'loading': self.loading, 'count': len(self.skins)},
                 'task': dict(self.task) if self.task else None,
                 'result': self.result,
@@ -359,6 +362,7 @@ class Backend:
         sw.card_quiet = [int(c) for c in self.cfg.get('card_quiet') or []]
         sw.card_style_keepvoice = [int(c) for c in self.cfg.get('card_style_keepvoice') or []]
         sw.card_style_voice = self.cfg.get('card_style_voice', True) is not False
+        sw.card_faces = norm_faces(self.cfg.get('card_faces'))
         with self.lock:
             self.sw = sw
             self.game_error = None
@@ -604,8 +608,35 @@ class Backend:
                 self.sw.card_style_voice = bool(voice)
         return self.state()
 
+    def _card_faces(self):
+        return norm_faces(self.cfg.get('card_faces'))
+
+    def _card_faces_applied(self):
+        return norm_faces(self.sw.state.get('card_faces')) if self.sw and not self.demo else []
+
+    def card_faces_payload(self):
+        if not self.sw or self.demo:
+            return {'cards': [], 'classes': {}}
+        try:
+            return self.sw.card_face_list()
+        except Exception as ex:
+            raise ApiError(f'读取卡牌数据失败：{ex}')
+
+    def set_card_faces(self, pairs):
+        """pairs：[{target: 显示成别的卡面的卡, source: 用谁的卡面, voice: 语音也换, foil: 用来源卡的动态异画}]。"""
+        if not isinstance(pairs, list):
+            raise ApiError('pairs 必须是列表')
+        faces = norm_faces([(p.get('target'), p.get('source'), p.get('voice', True) is not False, bool(p.get('foil')))
+                            for p in pairs if isinstance(p, dict)])
+        with self.lock:
+            self.cfg['card_faces'] = faces
+            self._save_cfg()
+            if self.sw:
+                self.sw.card_faces = faces
+        return self.state()
+
     def _has_cards(self):
-        return bool(self.cfg.get('card_art') or self.cfg.get('card_style'))
+        return bool(self.cfg.get('card_art') or self.cfg.get('card_style') or self.cfg.get('card_faces'))
 
     def _kick_precompute(self, swaps):
         """选好方案就在后台预先算好（结果进缓存），点“一键替换”时只剩写文件。"""
@@ -718,7 +749,8 @@ class Backend:
         self.log('开始替换：' + '，'.join([(f'主页插画 {self._home_name(a)} → {self._home_name(b)}' if parts == ('home',) else
                                            f'{self._name(a)} → {self._name(b)}' + ('' if parts is None else f'（只替换 {len(parts)} 部分）'))
                                           for a, b, parts in swap_list(swaps)] + ([f'卡面异画 {len(art)} 张'] if art else [])
-                                         + ([f'卡牌风格 {len(sty)} 张'] if sty else [])), 'info')
+                                         + ([f'卡牌风格 {len(sty)} 张'] if sty else [])
+                                         + ([f'卡面互换 {len(self._card_faces())} 张'] if self._card_faces() else [])), 'info')
         return self._start_task('apply', '替换', lambda: self._do_apply(swaps))
 
     def revert(self, clear_plan=True):
@@ -732,11 +764,13 @@ class Backend:
                 self.cfg['card_style'] = {}
                 self.cfg['card_quiet'] = []
                 self.cfg['card_style_keepvoice'] = []
+                self.cfg['card_faces'] = []
                 if self.sw:
                     self.sw.card_art = []
                     self.sw.card_style = {}
                     self.sw.card_quiet = []
                     self.sw.card_style_keepvoice = []
+                    self.sw.card_faces = []
                 self._save_cfg()
         return self._start_task('revert', '还原', self._do_revert)
 
@@ -1071,6 +1105,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(b.homes_payload())
                 if path == '/api/card_styles':
                     return self._json(b.card_styles_payload())
+                if path == '/api/card_faces':
+                    return self._json(b.card_faces_payload())
                 if path == '/api/cards':
                     return self._json(b.cards_payload())
                 if path == '/api/log':
@@ -1145,6 +1181,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.set_options(body))
             if path == '/api/home_swaps':
                 return self._json(b.set_home_swaps(body.get('pairs')))
+            if path == '/api/card_faces':
+                return self._json(b.set_card_faces(body.get('pairs')))
             if path == '/api/card_style':
                 return self._json(b.set_card_style(body.get('styles'), body.get('keepVoice'), body.get('voice')))
             if path == '/api/card_art':

@@ -119,7 +119,7 @@ img { user-select: none; -webkit-user-drag: none; }
   content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px;
   background: linear-gradient(90deg, transparent, rgba(233, 185, 73, .45) 30%, rgba(143, 125, 255, .45) 70%, transparent);
 }
-.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.brand { display: flex; align-items: center; gap: 12px; flex: none; }
 .brand-icon { width: 36px; height: 36px; border-radius: 9px; }
 .brand-title { font-size: 17px; font-weight: 700; letter-spacing: .06em; white-space: nowrap; }
 .brand-sub { font-family: var(--num); font-size: 10px; letter-spacing: .22em; color: var(--text3); margin-top: -2px; white-space: nowrap; }
@@ -145,7 +145,7 @@ img { user-select: none; -webkit-user-drag: none; }
 .tab-dot[hidden] { display: none; }
 
 .dir-chip {
-  margin-left: 0; display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 460px; flex: 0 1 auto;
+  margin-left: 0; display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 460px; flex: 0 1 auto; overflow: hidden;
   height: 36px; padding: 0 6px 0 12px; border-radius: 999px; border: 1px solid var(--line2);
   background: rgba(255, 255, 255, .03); color: var(--text2); transition: border-color .18s, background .18s;
 }
@@ -191,7 +191,7 @@ img { user-select: none; -webkit-user-drag: none; }
 .pane[hidden] { display: none; }
 .pane .dialog { width: auto; max-width: none; max-height: none; height: 100%; display: flex; flex-direction: column; overflow: hidden; animation: none; padding: 20px 22px; border-radius: 16px; background: var(--panel); box-shadow: none; }
 .pane .dialog h2 { margin-top: 0; }
-.pane .card-list, .pane .style-list, .pane .home-grid { flex: 1; min-height: 0; max-height: none; }
+.pane .card-list, .pane .style-list, .pane .home-grid, .pane .face-grid { flex: 1; min-height: 0; max-height: none; }
 .pane .dialog-actions { margin-top: 12px; justify-content: flex-start; }
 .app:not([data-tab="skin"]) .stage-scroll { display: none; }
 
@@ -409,6 +409,7 @@ img { user-select: none; -webkit-user-drag: none; }
 .stage-actions { flex: none; display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 12px 16px 14px; border-top: 1px solid var(--line); background: rgba(10, 10, 20, .6); }
 .stage-actions .btn-danger-ghost { height: 48px; }
 .fineprint { grid-column: 1 / -1; margin: 2px 0 0; font-size: 11px; color: var(--text3); line-height: 1.5; }
+.ver-row { grid-column: 1 / -1; display: flex; align-items: center; justify-content: flex-end; gap: 8px; font-size: 11px; color: var(--text3); }
 
 /* 任务进度遮罩 */
 .task { position: absolute; inset: 0; z-index: 10; display: grid; place-content: center; justify-items: center; gap: 10px; padding: 24px; text-align: center; background: rgba(9, 9, 18, .82); backdrop-filter: blur(6px); animation: fade .2s var(--ease); }
@@ -506,6 +507,7 @@ img { user-select: none; -webkit-user-drag: none; }
 }
 @media (max-width: 1180px) {
   .dir-chip { max-width: 300px; }
+  .brand-text { display: none; }          /* 窗口窄时只留图标，给选项卡和目录按钮让位 */
   .cchip .n { display: none; }
 }
 @media (max-height: 800px) {
@@ -584,3 +586,17 @@ img { user-select: none; -webkit-user-drag: none; }
 .home-tile.is-b { border-color: var(--gold); }
 .home-tile:disabled { opacity: .4; cursor: not-allowed; }
 .style-card .nm em { display: block; margin-top: 4px; font-size: 11px; font-style: normal; font-weight: 500; color: var(--text3); line-height: 1.4; }
+
+/* 卡面互换 */
+.face-opts { display: flex; flex-direction: column; gap: 3px; flex: none; font-size: 12px; color: var(--text2); }
+.face-opts label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; white-space: nowrap; }
+.face-class { flex: none; height: 34px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--line2); background: var(--bg3); color: var(--text); font: inherit; font-size: 13px; }
+.face-grid { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
+.face-grid .home-tile img { aspect-ratio: 1 / 1; min-height: 0; object-position: center; }
+.face-tile .face-mark { position: absolute; top: 4px; left: 4px; padding: 1px 6px; border-radius: 6px; font-size: 11px; background: rgba(0, 0, 0, .65); color: var(--gold-hi); }
+.face-tile .face-mark.is-src { color: var(--text2); }
+.face-tile.is-a .face-mark, .face-tile.is-b .face-mark { display: none; }
+.home-pair .face-vo { width: auto; padding: 0 6px; font-size: 11px; }
+.home-pair .face-vo.off { color: var(--text3); text-decoration: line-through; }
+.face-opts label.is-off { opacity: .4; cursor: not-allowed; }
+.face-tile .face-hp { position: absolute; top: 4px; right: 4px; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; color: #2a1a00; background: linear-gradient(180deg, var(--gold-hi), var(--gold)); }

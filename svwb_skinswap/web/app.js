@@ -135,6 +135,7 @@ function onState(st) {
   renderCardArt(st);
   renderCardStyle(st);
   renderHomeBar(st);
+  renderFaceBar(st);
   renderTask(st.task);
 
   if (st.logSeq !== S.logSeq) loadLogs();
@@ -630,9 +631,10 @@ function renderActions(st) {
   const blocked = !st.game.ok || !!st.game.running || busy || !!(st.meta && st.meta.broken);
   const btn = $('#btnApply');
   const txt = $('#applyText');
-  const planN = st.plan.length + (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length;
+  const planN = st.plan.length + (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length
+    + (st.cardFaces || []).length;
   const appliedN = st.applied.length + (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length
-    + (st.homeApplied || []).length;
+    + (st.homeApplied || []).length + (st.cardFacesApplied || []).length;
   let label = '一键替换', disabled = blocked;
   if (!planN && !appliedN) { disabled = true; btn.title = '先在上方选好两侧皮肤并加入方案'; }
   else if (!planN && appliedN) { label = '应用（撤销全部替换）'; btn.title = ''; }
@@ -702,8 +704,10 @@ async function onFpsToggle(e) {
 async function doApply() {
   const st = S.state;
   if (!st) return;
-  const art = (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length;
-  const artApplied = (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length + (st.homeApplied || []).length;
+  const art = (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length
+    + (st.cardFaces || []).length;
+  const artApplied = (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length + (st.homeApplied || []).length
+    + (st.cardFacesApplied || []).length;
   if (!st.plan.length && !art && (st.applied.length || artApplied)) { openConfirm(); return; }
   try { onState(await api('/api/apply', {})); } catch (e) { fail(e); }
 }
@@ -827,7 +831,7 @@ async function saveStyles() {
 }
 
 /* ------------------------------------------------------------------ 选项卡 */
-const TAB_PANES = { art: '#cardOverlay', style: '#styleOverlay', home: '#homeOverlay' };
+const TAB_PANES = { art: '#cardOverlay', style: '#styleOverlay', face: '#faceOverlay', home: '#homeOverlay' };
 function mountPanes() {
   // 卡面异画 / 卡牌风格 / 主页插画原来是弹窗：把内容搬进主区域左栏，作为选项卡页面
   for (const [k, sel] of Object.entries(TAB_PANES)) {
@@ -843,7 +847,7 @@ function mountPanes() {
   }
 }
 function setTab(t) {
-  if (!['skin', 'art', 'style', 'home'].includes(t)) t = 'skin';
+  if (!['skin', 'art', 'style', 'face', 'home'].includes(t)) t = 'skin';
   S.tab = t;
   $('#app').dataset.tab = t;
   document.querySelectorAll('#tabs .tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
@@ -854,6 +858,7 @@ function setTab(t) {
     if (t === 'art') openCards();
     else if (t === 'style') openStyles();
     else if (t === 'home') openHomes();
+    else if (t === 'face') openFaces();
   }
   try { localStorage.setItem('svwb.tab', t); } catch (e) { /* 忽略 */ }
 }
@@ -909,6 +914,89 @@ function renderHomes() {
 async function saveHomes() {
   try {
     onState(await api('/api/home_swaps', { pairs: S.homeSel }));
+  } catch (e) { fail(e); }
+}
+
+/* ------------------------------------------------------------------ 卡面互换 */
+function faceKey(list) { return JSON.stringify((list || []).map((p) => [p.target, p.source, p.voice !== false, !!p.foil]).sort()); }
+function faceHasFoil(id) { const c = faceCard(id); return !!(c && c.hp); }
+function faceCard(id) { return (S.faceById || {})[id]; }
+function faceName(id) { const c = faceCard(id); return c ? c.name : String(id); }
+function faceOk(a, b) {            // b 的卡面能不能给 a 用：随从（有进化卡面）只能换成同样有进化卡面的
+  const ca = faceCard(a), cb = faceCard(b);
+  return !(ca && cb && ca.evo && !cb.evo);
+}
+function renderFaceBar(st) {
+  const sel = st.cardFaces || [], done = st.cardFacesApplied || [];
+  const sum = $('#faceSum');
+  if (!sel.length && !done.length) sum.textContent = '把任意一张卡显示成另一张卡的卡面';
+  else if (faceKey(sel) === faceKey(done)) sum.innerHTML = `<span class="on">${sel.length} 张已生效</span>`;
+  else if (!sel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原样';
+  else sum.innerHTML = `<span class="on">已选 ${sel.length} 张</span> · 点「一键替换」生效`;
+  $('#btnFace').disabled = !st.game.ok || !!st.task;
+  $('#dotFace').hidden = faceKey(sel) === faceKey(done);
+}
+
+async function openFaces() {
+  S.faceSel = ((S.state && S.state.cardFaces) || []).map((p) => ({ target: p.target, source: p.source, voice: p.voice !== false, foil: !!p.foil }));
+  S.facePick = { a: 0, b: 0, slot: 'a' };
+  if (!S.faces) {
+    try {
+      const r = await api('/api/card_faces');
+      S.faces = r.cards;
+      S.faceById = {};
+      r.cards.forEach((c) => { S.faceById[c.id] = c; });
+      $('#faceClass').innerHTML = '<option value="">全部职业</option>'
+        + Object.entries(r.classes || {}).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('');
+    } catch (e) { fail(e); return; }
+  }
+  renderFaceGrid();
+}
+
+function renderFaceGrid() {
+  const q = $('#faceSearch').value.trim(), cls = $('#faceClass').value, tok = $('#faceToken').checked;
+  const list = (S.faces || []).filter((c) => (tok || !c.token) && (!cls || String(c.cls) === cls)
+    && (!q || c.name.includes(q) || String(c.id).includes(q) || c.also.some((n) => n.includes(q))));
+  $('#faceGrid').innerHTML = list.length ? list.map((c) => `<button type="button" class="home-tile face-tile" data-id="${c.id}" title="${esc(c.name + (c.also.length ? '\n同一张卡面：' + c.also.join('、') : ''))}">
+      <img src="/img/cardtex/${c.tex}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><i class="face-mark" hidden></i>${c.hp ? '<i class="face-hp" title="有动态异画">异画</i>' : ''}<span>${esc(c.name)}</span></button>`).join('')
+    : '<div class="plan-empty">没有找到这张卡</div>';
+  renderFacePick();
+}
+
+function renderFacePick() {
+  const pk = S.facePick, st = S.state || {};
+  for (const k of ['a', 'b']) {
+    const el = $(k === 'a' ? '#faceSlotA' : '#faceSlotB');
+    el.classList.toggle('active', pk.slot === k);
+    el.classList.toggle('filled', !!pk[k]);
+    el.querySelector('b').textContent = pk[k] ? faceName(pk[k]) : '点下面的卡';
+  }
+  const both = $('#faceBoth').checked;
+  const canFoil = !!pk.b && faceHasFoil(pk.b);
+  $('#faceFoil').disabled = !canFoil;
+  $('#faceFoilLbl').classList.toggle('is-off', !canFoil);
+  const ok = pk.a && pk.b && pk.a !== pk.b && faceOk(pk.a, pk.b) && (!both || faceOk(pk.b, pk.a));
+  $('#faceAdd').disabled = !ok;
+  $('#faceAdd').title = pk.a && pk.b && !ok ? '随从有进化后的卡面，只能换成同样有进化卡面的卡' : '';
+  const over = (id) => (st.cardArt || []).includes(id) || String(id) in (st.cardStyle || {});
+  $('#facePairs').innerHTML = S.faceSel.map((p, i) => `<span class="home-pair"${over(p.target) ? ' title="这张卡也选了卡面异画或卡牌风格，以那边为准"' : ''}>${esc(faceName(p.target))} → ${esc(faceName(p.source))}${over(p.target) ? '（以异画/风格为准）' : ''}${faceHasFoil(p.source) ? `<button type="button" class="face-vo${p.foil ? '' : ' off'}" data-foil="${i}" title="${p.foil ? '显示成来源卡的动态异画（带动画和入场立绘），点一下改成普通卡面' : '只用普通卡面，点一下改成动态异画（带动画和入场立绘）'}">异画</button>` : ''}<button type="button" class="face-vo${p.voice ? '' : ' off'}" data-vo="${i}" title="${p.voice ? '语音也换成来源卡的，点一下改成保留原版语音' : '只换卡面、保留原版语音，点一下改成语音也换'}">语音</button><button type="button" data-del="${i}" title="移除">×</button></span>`).join('');
+  const tg = new Set(S.faceSel.map((p) => p.target)), src = new Set(S.faceSel.map((p) => p.source));
+  document.querySelectorAll('#faceGrid .face-tile').forEach((t) => {
+    const id = Number(t.dataset.id);
+    t.classList.toggle('is-a', pk.a === id);
+    t.classList.toggle('is-b', pk.b === id);
+    t.disabled = pk.slot === 'b' && !!pk.a && id !== pk.a && !faceOk(pk.a, id);
+    const m = t.querySelector('.face-mark');
+    m.hidden = !tg.has(id) && !src.has(id);
+    m.classList.toggle('is-src', !tg.has(id));
+    m.textContent = tg.has(id) ? '已换' : '来源';
+  });
+  $('#faceCount').textContent = `已选 ${S.faceSel.length} 张 / 共 ${(S.faces || []).length} 张`;
+}
+
+async function saveFaces() {
+  try {
+    onState(await api('/api/card_faces', { pairs: S.faceSel }));
   } catch (e) { fail(e); }
 }
 
@@ -1255,6 +1343,42 @@ function bind() {
     const top = $('#homeGrid').scrollTop;
     renderHomes();
     $('#homeGrid').scrollTop = top;
+  });
+  $('#faceClear').addEventListener('click', () => { S.faceSel = []; renderFacePick(); saveFaces(); });
+  $('#faceSearch').addEventListener('input', renderFaceGrid);
+  $('#faceClass').addEventListener('change', renderFaceGrid);
+  $('#faceToken').addEventListener('change', renderFaceGrid);
+  $('#faceBoth').addEventListener('change', renderFacePick);
+  $('#faceSlotA').addEventListener('click', () => { S.facePick.slot = 'a'; renderFacePick(); });
+  $('#faceSlotB').addEventListener('click', () => { S.facePick.slot = 'b'; renderFacePick(); });
+  $('#faceAdd').addEventListener('click', () => {
+    const { a, b } = S.facePick;
+    if (!a || !b || a === b) return;
+    const voice = $('#faceVoice').checked, foil = $('#faceFoil').checked;
+    const add = [{ target: a, source: b, voice, foil: foil && faceHasFoil(b) }];
+    if ($('#faceBoth').checked) add.push({ target: b, source: a, voice, foil: foil && faceHasFoil(a) });
+    const ts = new Set(add.map((p) => p.target));
+    S.faceSel = S.faceSel.filter((p) => !ts.has(p.target)).concat(add);
+    S.facePick = { a: 0, b: 0, slot: 'a' };
+    renderFacePick();
+    saveFaces();
+  });
+  $('#facePairs').addEventListener('click', (e) => {
+    const v = e.target.closest('[data-vo]'), d = e.target.closest('[data-del]'), f = e.target.closest('[data-foil]');
+    if (f) S.faceSel[Number(f.dataset.foil)].foil = !S.faceSel[Number(f.dataset.foil)].foil;
+    else if (v) S.faceSel[Number(v.dataset.vo)].voice = !S.faceSel[Number(v.dataset.vo)].voice;
+    else if (d) S.faceSel.splice(Number(d.dataset.del), 1);
+    else return;
+    renderFacePick();
+    saveFaces();
+  });
+  $('#faceGrid').addEventListener('click', (e) => {
+    const t = e.target.closest('.face-tile');
+    if (!t || t.disabled) return;
+    const pk = S.facePick;
+    pk[pk.slot] = Number(t.dataset.id);
+    if (pk.slot === 'a') pk.slot = 'b';
+    renderFacePick();
   });
   $('#styleClear').addEventListener('click', () => { S.styleSel = {}; renderStyles(); saveStyles(); });
   $('#styleSearch').addEventListener('input', renderStyles);

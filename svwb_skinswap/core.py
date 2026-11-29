@@ -126,6 +126,22 @@ def norm_styles(d):
     return out
 
 
+def norm_faces(x):
+    """卡面互换设置统一成 [[目标卡 ID, 来源卡 ID, 语音也换(bool), 用来源卡的动态异画(bool)], ...]
+    （按目标卡排序，同一张目标卡只留第一条）。"""
+    out, seen = [], set()
+    for p in x or []:
+        try:
+            a, b = int(p[0]), int(p[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if a == b or a in seen:
+            continue
+        seen.add(a)
+        out.append([a, b, bool(p[2]) if len(p) > 2 else True, bool(p[3]) if len(p) > 3 else False])
+    return sorted(out)
+
+
 IMAGE_KINDS = {
     'thumb': [('UI/LeaderSkinThumbnail/utx_base_leaderskin_thumbnail_{id}', (342, 370)),
               ('UI/ClassChar/utx_pict_leader_{id}_00', (370, 370))],
@@ -542,6 +558,7 @@ class SkinSwapper:
         self.card_quiet = []                    # 卡面异画里关掉入场立绘演出的卡（普通卡 ID），见 _quiet_summons
         self.card_style_keepvoice = []          # 卡牌风格里保留原版语音的卡（普通卡 ID），见 _rewrite_card_styles
         self.card_style_voice = True            # 总开关：风格的语音也一起换；关掉 = 所有风格都保留原版语音
+        self.card_faces = []                    # 卡面互换：[[目标卡, 来源卡, 语音也换]]（普通卡 ID），见 _rewrite_card_faces
         self.state = self._load_state()
 
     # ------------------------------------------------------------ state
@@ -635,7 +652,7 @@ class SkinSwapper:
         来源模型带进化时间轴/特效的组合一定要重做；其它组合只有主数据的改法变了，只比主数据。
         结果按状态缓存（界面会频繁查询）。"""
         applied = self.state.get('applied') or []
-        has_cards = self.state.get('card_art') or self.state.get('card_style')
+        has_cards = self.state.get('card_art') or self.state.get('card_style') or self.state.get('card_faces')
         if not (applied or has_cards) or self.state.get('logic') == APPLY_LOGIC:
             return False
         rows = self._rows()
@@ -973,6 +990,10 @@ class SkinSwapper:
                                 report.append(f'卡面：其中 {len(self.quiet_effective())} 张关掉了入场立绘演出')
                         if self.card_style:
                             report.append(f'卡牌风格：{len(self.card_style)} 张卡换成了指定的风格')
+                        if self.faces_effective():
+                            report.append(f'卡面互换：{len(self.faces_effective())} 张卡显示成了别的卡的卡面')
+                        for a, b in getattr(self, 'faces_skipped', []):
+                            report.append(f'卡面互换：{a} 是随从（有进化后的卡面），{b} 没有进化卡面，这组跳过了')
 
         # 写入：先备份原文件，再原子替换
         if progress:
@@ -980,7 +1001,7 @@ class SkinSwapper:
         written = {}
         code_rec = {}
         try:
-            if self.card_art and MASTER_NAME in {n for n, _ in files.values()}:
+            if self.uses_foil_code() and MASTER_NAME in {n for n, _ in files.values()}:
                 # 卡面异画的人物动画按卡 ID 加载：改游戏代码让普通卡按主数据里的映射去找异画的动画
                 code_rec, bad = hotfix.apply(self.data_dir)
                 for p, why in bad:
@@ -1006,6 +1027,8 @@ class SkinSwapper:
                           {v['name'] for v in written.values()} else [],
                           'card_quiet': sorted(int(c) for c in self.card_quiet if int(c) in {int(x) for x in self.card_art})
                           if MASTER_NAME in {v['name'] for v in written.values()} else [],
+                          'card_faces': self.faces_effective() if MASTER_NAME in
+                          {v['name'] for v in written.values()} else [],
                           'hotfix': code_rec,
                           'logic': APPLY_LOGIC, 'time': time.time()}
             self._save_state()
@@ -1381,11 +1404,13 @@ class SkinSwapper:
             if changed:
                 mm.set_table(table, sorted(by.values(), key=lambda r: r[0]), high=True)
                 n_tf += 1
+        # 优先级：动态异画 > 卡牌风格 > 卡面互换（后两步把卡指向别的资源行，互换改的是这张卡自己的资源行）
+        n_face = self._rewrite_card_faces(mm)
         n_style = self._rewrite_card_styles(mm)     # 先换风格，同一张卡也选了动态异画时以异画为准
         n_card = self._rewrite_cards(mm)
-        if not n and not n_evo and not n_tf and not n_card and not n_style:
+        if not n and not n_evo and not n_tf and not n_card and not n_style and not n_face:
             return mdata, 0, 0
-        return mm.build(), n, n_evo + n_tf + n_card + n_style
+        return mm.build(), n, n_evo + n_tf + n_card + n_style + n_face
 
     def card_art_list(self):
         """可以换成动态异画的卡：[{id: 普通卡 ID, hp: 高级异画卡 ID, name}]。"""
@@ -1552,11 +1577,139 @@ class SkinSwapper:
         cards = self.card_style_keepvoice if self.card_style_voice else self.card_style
         return sorted(int(c) for c in cards if int(c) in self.card_style and int(c) not in art)
 
+    # ------------------------------------------------------------ 卡面互换
+    # CardResourceMaster 里决定卡面插画的列：TextureName, HeaderTextureName（卡组/对战记录的横条图），
+    # 普通/进化/超进化三种形态的插画裁切（Tilling*/Offset*）。贴图按 TextureName 加载：
+    # Card/Textures/{TextureName}（进化后 +1）、材质 Card/Materials/{TextureName}_M（闪卡的 TextureName 指向闪卡材质）
+    FACE_COLS = (1, 2) + tuple(range(26, 38))
+    TEX_PREFIX = 'Assets/_Wizard2Resources/Card/Textures/'
+
+    def faces_effective(self):
+        """实际生效的卡面互换：同一张卡也选了卡面异画或卡牌风格时以那两个为准（这组不生效）。"""
+        busy = {int(x) for x in self.card_art} | {int(k) for k in self.card_style}
+        return [p for p in norm_faces(self.card_faces) if p[0] not in busy]
+
+    def _foil_faces(self, cm):
+        """卡面互换里要用来源卡动态异画的组：[(目标卡, 异画卡 ID, 语音也换)]（来源卡没有异画的忽略）。"""
+        out = []
+        for a, b, voice, foil in self.faces_effective():
+            rb = cm.get(b)
+            hp = cm.get(rb[8]) if foil and rb else None
+            if hp and hp[5] == 2:
+                out.append((a, hp[0], voice))
+        return out
+
+    def uses_foil_code(self):
+        """需要改游戏代码（让普通卡也加载异画的人物动画）：选了卡面异画，或卡面互换里用了异画。"""
+        return bool(self.card_art) or any(p[3] for p in self.faces_effective())
+
+    @staticmethod
+    def _face_variants(cm, cid):
+        """一张普通卡各版本用的卡面资源：{FoilType: 资源 ID}（0 普通、1 闪卡；欢迎卡和普通版共用资源）。"""
+        r = cm.get(cid)
+        out = {}
+        for v in ((r[6], r[7]) if r else ()):
+            x = cm.get(v)
+            if x and x[5] in (0, 1):
+                out[x[5]] = x[2]
+        return out
+
+    def _has_evo(self, rows, tex):
+        return isinstance(tex, int) and (self.TEX_PREFIX + str(tex + 1)) in rows
+
+    def card_face_list(self):
+        """可以互换卡面的卡：{cards: [{id, name, cls, tex, evo, token, voice, also, downloaded}], classes: {职业: 名字}}。
+        只列普通卡和衍生卡（1/9 开头、FoilType 0、有自己的贴图）；共用同一张贴图的卡（激奏版等）并成一条。"""
+        rows = self._rows()
+        mrow = rows.get(MASTER_NAME)
+        data = self._read_orig(mrow) if mrow else None
+        if not data:
+            return {'cards': [], 'classes': {}}
+        mm = MasterMemory(data)
+        cm = {r[0]: r for r in mm.table('CardMaster')}
+        bcm = {r[0]: r for r in mm.table('BaseCardMaster')}
+        crm = {r[0]: r for r in mm.table('CardResourceMaster')}
+        lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        classes = {str(i): lab.get(f'ClassName_{i:04d}') or f'职业 {i}' for i in sorted({b[2] for b in bcm.values()})}
+        if classes.get('5', '').startswith('职业'):
+            classes['5'] = '夜魔'
+        seen, out = {}, []
+        for cid in sorted(cm):
+            r = cm[cid]
+            if r[5] != 0 or str(cid)[0] not in '19' or r[6] != cid:
+                continue
+            res = crm.get(r[2])
+            tex = res[1] if res else None
+            name = lab.get(f'CN_{cid}') or str(cid)
+            if tex is None or (self.TEX_PREFIX + str(tex)) not in rows:
+                continue
+            if tex in seen:
+                if name not in seen[tex]['also'] and name != seen[tex]['name']:
+                    seen[tex]['also'].append(name)
+                continue
+            b = bcm.get(r[1])
+            hp = cm.get(r[8])
+            e = {'id': cid, 'name': name, 'cls': b[2] if b else 0, 'tex': tex, 'evo': self._has_evo(rows, tex),
+                 'hp': hp[0] if hp and hp[5] == 2 else 0,
+                 'token': str(cid)[0] == '9', 'voice': bool(res[38]), 'also': [],
+                 'downloaded': self._file_ok(rows[self.TEX_PREFIX + str(tex)])}
+            seen[tex] = e
+            out.append(e)
+        return {'cards': out, 'classes': classes}
+
+    def _rewrite_card_faces(self, mm):
+        """card_faces 里的每组 [A, B, 语音]：A 的普通版/闪卡版显示 B 对应版本的卡面插画（贴图、横条图、裁切），
+        语音为真时连 B 的语音一起换。改的是 A 自己的资源行（和共用 A 这张贴图的激奏版等资源行），
+        卡 ID、CardMaster 都不变，B 本身不受影响；数值都从原版读，A↔B 互换也不会串。
+        A 是随从（有进化后卡面）而 B 没有进化卡面时跳过（进化后会找不到贴图）。"""
+        self.faces_skipped = []
+        pairs = self.faces_effective()
+        if not pairs:
+            return 0
+        rows = self._rows()
+        cm = {r[0]: r for r in mm.original_table('CardMaster')}
+        ocrm = {r[0]: r for r in mm.original_table('CardResourceMaster')}
+        lab = {r[0]: r[1] for r in mm.original_table('MasterTextLabel')}
+        by_tex = {}
+        for rid, r in ocrm.items():
+            by_tex.setdefault(r[1], []).append(rid)
+        crt = mm.table('CardResourceMaster')
+        crm = {r[0]: r for r in crt}
+        n = 0
+        for a, b, voice, foil in pairs:
+            if foil and cm.get(cm.get(b, [0] * 9)[8], [0] * 6)[5] == 2:
+                continue                          # 用来源卡的动态异画：在 _rewrite_cards 里处理
+            va, vb = self._face_variants(cm, a), self._face_variants(cm, b)
+            if 0 not in va or 0 not in vb or va[0] not in ocrm or vb[0] not in ocrm:
+                continue
+            if self._has_evo(rows, ocrm[va[0]][1]) and not self._has_evo(rows, ocrm[vb[0]][1]):
+                self.faces_skipped.append((lab.get(f'CN_{a}') or a, lab.get(f'CN_{b}') or b))
+                continue
+            own = set(va.values())
+            for ft, ra in va.items():
+                src = ocrm.get(vb.get(ft, vb[0]))
+                if not src or ra not in ocrm:
+                    continue
+                for rid in by_tex.get(ocrm[ra][1], [ra]):
+                    dst = crm.get(rid)
+                    if dst is None:
+                        continue
+                    cols = self.FACE_COLS + (self.VOICE_COLS if voice and rid in own else ())
+                    for i in cols:
+                        if dst[i] != src[i]:
+                            dst[i] = src[i]
+                            n += 1
+        if n:
+            mm.set_table('CardResourceMaster', crt, high=True)
+        return n
+
     def _rewrite_cards(self, mm):
-        """把 card_art 里的卡（普通版和闪卡版）显示成它的动态异画：
+        """把 card_art 里的卡（普通版和闪卡版）显示成它的动态异画（卡面互换选了“异画”的，显示成来源卡的异画）：
         CardMaster 的卡面资源指向异画的资源、FoilType 设成 2（游戏按它走异画的材质和 Spine 动画），
         HighPremiumCard 里给这两张卡复制一份异画的动画缩放/位置。卡的 ID 不变，拥有/对战数据不受影响。"""
-        if not self.card_art:
+        ocm = {r[0]: r for r in mm.original_table('CardMaster')}
+        foil_faces = self._foil_faces(ocm)
+        if not self.card_art and not foil_faces:
             return 0
         cmt = mm.table('CardMaster')
         by = {r[0]: r for r in cmt}
@@ -1567,10 +1720,13 @@ class SkinSwapper:
         mpt = mm.table('StarterCardIdMapper')
         mpby = {r[0]: r for r in mpt}
         n = 0
-        for base in self.card_art:
-            rb = by.get(int(base))
-            hp = by.get(rb[8]) if rb else None          # [8] HighRankFoilCardId
-            if not hp or hp[5] != 2 or hp[0] not in hpby:
+        # （目标卡, 异画卡）：卡面异画是这张卡自己的异画；卡面互换选了“异画”的是来源卡的异画
+        todo = [(int(base), (ocm.get(int(base)) or [0] * 9)[8]) for base in self.card_art]
+        todo += [(a, h) for a, h, _ in foil_faces]
+        for base, hid in todo:
+            rb = by.get(base)
+            hp = ocm.get(hid)                           # [8] HighRankFoilCardId
+            if not rb or not hp or hp[5] != 2 or hp[0] not in hpby:
                 continue
             for cid in {rb[6], rb[7]}:                  # [6] NormalCardId [7] FoilCardId
                 r = by.get(cid)
@@ -1591,6 +1747,24 @@ class SkinSwapper:
             mm.set_table('CardMaster', cmt, high=True)
             mm.set_table('HighPremiumCard', sorted(hpby.values(), key=lambda r: r[0]), high=True)
             mm.set_table('StarterCardIdMapper', sorted(mpby.values(), key=lambda r: r[0]), high=True)
+        # 卡面互换用异画、但不换语音：异画资源行的语音列换回目标卡原本的（异画卡自己的语音也会跟着变）
+        keep = [(a, h) for a, h, voice in foil_faces if not voice]
+        if keep:
+            crt = mm.table('CardResourceMaster')
+            crm = {r[0]: r for r in crt}
+            ocrm = {r[0]: r for r in mm.original_table('CardResourceMaster')}
+            m = 0
+            for a, h in keep:
+                src, dst = ocrm.get((ocm.get(a) or [0] * 3)[2]), crm.get(ocm[h][2])
+                if not src or not dst:
+                    continue
+                for i in self.VOICE_COLS:
+                    if dst[i] != src[i]:
+                        dst[i] = src[i]
+                        m += 1
+            if m:
+                mm.set_table('CardResourceMaster', crt, high=True)
+            n += m
         n += self._quiet_summons(mm)
         return n
 
@@ -1703,7 +1877,9 @@ class SkinSwapper:
             return True, '异画入场立绘设置有变化'
         if self.keepvoice_effective() != sorted(map(int, self.state.get('card_style_keepvoice') or [])):
             return True, '卡牌风格语音设置有变化'
-        if self.card_art and any(st['state'] in ('orig', 'partial') for st in hotfix.status(self.data_dir)):
+        if self.faces_effective() != norm_faces(self.state.get('card_faces')):
+            return True, '卡面互换设置有变化'
+        if self.uses_foil_code() and any(st['state'] in ('orig', 'partial') for st in hotfix.status(self.data_dir)):
             return True, '游戏更新了代码文件，卡面异画需要重新替换一次'
         if self.logic_stale():
             return True, '工具更新了替换方式（修复了卡牌风格不生效等问题），需要重新替换一次'
