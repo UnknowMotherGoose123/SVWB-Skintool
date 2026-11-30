@@ -49,7 +49,7 @@ def main():
         '--collect-all', 'av',                # 视频放不进原文件时重新编码成 VP9（含 FFmpeg/libvpx）
         '--collect-submodules', 'PIL',
         '--collect-submodules', 'svwb_skinswap',
-        '--exclude-module', 'numpy',
+        # numpy 不再排除：一代主战者语音（HCA 解码）要用，hca.py 直接导入，PyInstaller 自带钩子会收集
         # 用不到的大块：选文件夹改用系统原生对话框（不要 tkinter）；不联网（不要 ssl/requests/加密库）；
         # 图片只用 PNG/WebP（不要 AVIF/ICC）；哈希不用 OpenSSL；fsspec 只用本地文件
         '--exclude-module', 'tkinter', '--exclude-module', '_tkinter', '--exclude-module', 'PIL.ImageTk',

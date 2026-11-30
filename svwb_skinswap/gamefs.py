@@ -58,6 +58,22 @@ class LocalFS:
         """拿到一个能直接交给 sqlite3 等库打开的本地路径（电脑版就是原路径）。"""
         return p
 
+    def listdir(self, p):
+        """目录里的名字；目录不存在返回 []。"""
+        try:
+            return os.listdir(p)
+        except OSError:
+            return []
+
+    def remove(self, p):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+    def makedirs(self, p):
+        os.makedirs(p, exist_ok=True)
+
 
 FS = LocalFS()
 

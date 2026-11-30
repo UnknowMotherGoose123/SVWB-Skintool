@@ -113,6 +113,17 @@ class ShizukuFS:
         with open(src, 'rb') as fp:
             self.write_atomic(dst, fp.read())
 
+    def listdir(self, p):
+        return sorted((self._listing(p) or {}).keys())
+
+    def remove(self, p):
+        self._forget(p)
+        GameFs.delete(p)
+
+    def makedirs(self, p):
+        self._forget(p + '/x')
+        GameFs.mkdirs(p)
+
     def local_path(self, p, cache_dir=None):
         """sqlite3 只能打开本地文件：游戏里的 meta 拷一份到 App 自己的目录，文件变了才重新拷。"""
         key = self.stat_key(p)

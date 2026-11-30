@@ -15,6 +15,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import time
@@ -413,6 +414,37 @@ def hotfix_dir(game_dir):
     return os.path.join(data_dir(game_dir), 'StreamingAssets', 'Hotfix', 'Release')
 
 
+ANDROID_VER = 'version_android.txt'
+
+
+def _android_pkg(game_dir):
+    m = re.search(r'/Android/data/([^/\\]+)', str(game_dir).replace('\\', '/'))
+    return m.group(1) if m else None
+
+
+def apk_hotfix_version(game_dir):
+    """手机版：游戏安装包（APK）里自带的热更新代码版本（assets/Hotfix/Release/version_android.txt）。读不到返回 None。"""
+    pkg = _android_pkg(game_dir)
+    if not pkg:
+        return None
+    try:
+        import zipfile
+        from java import jclass
+        app = jclass('com.chaquo.python.Python').getPlatform().getApplication()
+        src = str(app.getPackageManager().getApplicationInfo(pkg, 0).sourceDir)
+        with zipfile.ZipFile(src) as z:
+            txt = z.read('assets/Hotfix/Release/' + ANDROID_VER).decode('utf-8-sig').strip()
+        return tuple(int(x) for x in txt.split('.'))
+    except Exception:
+        return None
+
+
+def _bumped(v):
+    """版本号最后一位加一（11.10.10.6 → 11.10.10.7）：不管游戏是逐段比较还是去掉点当整数比，都比原来大，
+    又不会大过官方再下一次更新太多（加一段如 11.10.10.6.1 在整数比较下会大过以后所有更新，挡住游戏下载新代码）。"""
+    return v[:-1] + (v[-1] + 1,)
+
+
 def _version(path, name='version_windows.txt'):
     try:
         txt = gamefs.FS.read(os.path.join(path, name)).decode('utf-8-sig').strip()
@@ -427,10 +459,14 @@ def hotfix_copies(game_dir):
     patch：游戏下载热更新后拷出来的 …/Hotfix/Windows/Release（现在在 StreamingAssets 下，老版本在 LocalLow 下）。
     游戏启动时：补丁目录版本号比 base 新就加载补丁目录，否则加载 base。active 标出实际加载的那份。"""
     if is_android(game_dir):
-        # 安装包里自带的那份在 APK 里改不了；游戏下载的新版拷在这里，版本比自带的新，游戏用的就是它
+        # 安装包里自带的那份在 APK 里改不了；游戏下载的热更新放在这里。
+        # 游戏启动时比较两边的版本号（HasNewHotfixPatch）：这里的比安装包自带的新才加载这里，
+        # 一样新就加载安装包里的（2026-11-30 朋友手机日志：patchNum == localNum → LoadFromStreamingAssets）。
         p = os.path.join(game_dir, ANDROID_REL)
-        return [{'path': os.path.normpath(p), 'kind': 'patch', 'version': _version(p, 'version_android.txt'),
-                 'active': True}]
+        v = _version(p, ANDROID_VER)
+        apk = apk_hotfix_version(game_dir)
+        return [{'path': os.path.normpath(p), 'kind': 'patch', 'version': v, 'apk_version': apk,
+                 'active': True, 'shadowed': bool(apk) and v <= apk}]
     data = data_dir(game_dir)
     cands = [('base', os.path.join(data, 'StreamingAssets', 'Hotfix', 'Release')),
              ('patch', os.path.join(data, 'StreamingAssets', 'Hotfix', 'Windows', 'Release'))]
@@ -563,12 +599,66 @@ def status(game_dir):
     for c in copies:
         c['state'], c['files'], c['error'] = _copy_state(c)
     act = next(c for c in copies if c['active'])
+    # 手机版：热更新版本不比安装包新时，游戏加载的是安装包里自带的原版代码，这里的补丁不生效
+    state = '60' if act.get('shadowed') and act['state'] != 'unknown' else act['state']
     return {
-        'state': act['state'], 'version': ver_str(act['version']), 'error': act['error'],
+        'state': state, 'version': ver_str(act['version']), 'error': act['error'],
         'copies': copies,
-        'can_on': act['state'] != 'unknown' and any(c['state'] in ('60', 'mixed') for c in copies),
-        'can_off': any(c['state'] in ('120', 'mixed') for c in copies),
+        'can_on': act['state'] != 'unknown' and (bool(act.get('shadowed'))
+                                                 or any(c['state'] in ('60', 'mixed') for c in copies)),
+        'can_off': any(c['state'] in ('120', 'mixed') for c in copies) or _android_bump_record(copies) is not None,
     }
+
+
+def _android_bump_record(copies):
+    """手机版：工具改过的热更新版本号记录（{'path', 'orig', 'new'}），没有返回 None。"""
+    for c in copies:
+        if 'apk_version' in c:
+            rec = _load_manifest().get(os.path.join(c['path'], ANDROID_VER))
+            if isinstance(rec, dict) and 'orig_text' in rec:
+                return rec
+    return None
+
+
+def _android_bump(c, log):
+    """手机版开启 120 帧：热更新版本不比安装包新，就把版本号最后一位加一，让游戏加载这里打过补丁的代码。"""
+    if 'apk_version' not in c:
+        return False
+    path = os.path.join(c['path'], ANDROID_VER)
+    v, apk = c['version'], c['apk_version']
+    if apk and v > apk:
+        return False                                   # 本来就比安装包新，游戏会加载这里
+    if not v:
+        raise PatchError(f'读不出热更新的版本号（{ANDROID_VER}）')
+    old = gamefs.FS.read(path)
+    new_v = _bumped(max(v, apk or v))
+    new = '.'.join(str(x) for x in new_v).encode()
+    if old.endswith(b'\n'):
+        new += b'\n'
+    _write(path, new)
+    man = _load_manifest()
+    man[path] = {'orig_text': old.decode('utf-8', 'replace'), 'new_text': new.decode(), 'time': time.strftime('%Y-%m-%d %H:%M:%S')}
+    _save_manifest(man)
+    log(f'[热更新 {ver_str(v)}] 版本号改成 {ver_str(new_v)}（安装包自带 {ver_str(apk) if apk else "读不到"}），'
+        f'游戏才会加载打过补丁的这份代码')
+    return True
+
+
+def _android_unbump(copies, log):
+    """手机版关闭 120 帧：版本号还是工具改的那个，就改回原来的。"""
+    rec = _android_bump_record(copies)
+    if not rec:
+        return False
+    c = next(c for c in copies if 'apk_version' in c)
+    path = os.path.join(c['path'], ANDROID_VER)
+    man = _load_manifest()
+    cur = gamefs.FS.read(path).decode('utf-8', 'replace')
+    if cur == rec.get('new_text'):
+        _write(path, rec['orig_text'].encode())
+        log(f'[热更新] 版本号改回 {rec["orig_text"].strip()}')
+    man.pop(path, None)                                # 游戏已经更新过版本号就不动它，只清掉记录
+    _save_manifest(man)
+    return True
 
 
 def _write(path, data):
@@ -611,9 +701,10 @@ def enable_120(game_dir, log=print):
                      'time': time.strftime('%Y-%m-%d %H:%M:%S')}
         _save_manifest(man)
         log(f'[{_label(c)}] {n}：已改成 120 帧')
-    if not plan:
+    bumped = any(_android_bump(c, log) for c in copies)
+    if not plan and not bumped:
         log('所有副本都已经是 120 帧')
-    return len(plan)
+    return len(plan) + bumped
 
 
 def restore_60(game_dir, log=print):
@@ -647,6 +738,7 @@ def restore_60(game_dir, log=print):
                        else '没有备份记录，按补丁反向改回')
                 log(f'[{_label(c)}] {n}：已改回 60 帧（{why}）')
             changed += 1
+    changed += _android_unbump(copies, log)
     if not changed:
         log('所有副本都已经是原版')
     return changed

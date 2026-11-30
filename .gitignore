@@ -34,3 +34,9 @@ desktop.ini
 *.jks
 *.keystore
 signing.properties
+
+# 一代主战者数据包（约 1GB，由 tools/build_classic_pack.py 生成）
+*.svpack
+
+# 交接包（整理给别人继续工作用的压缩包）
+交接包*.zip

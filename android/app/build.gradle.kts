@@ -20,8 +20,8 @@ android {
         applicationId = "io.github.svtoolbox"
         minSdk = 24
         targetSdk = 36
-        versionCode = 3
-        versionName = "2.3.3"          // 和电脑版工具箱同一个版本号
+        versionCode = 4
+        versionName = "2.3.4"          // 和电脑版工具箱同一个版本号
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -40,6 +40,19 @@ android {
                 keyAlias = signingProps.getProperty("keyAlias")
                 keyPassword = signingProps.getProperty("keyPassword")
             }
+        }
+    }
+
+    // 两个 App 共用一套代码：toolbox = 影之诗工具箱；export = 影之诗数据导出（扫描并打包怀旧服等的数据）
+    flavorDimensions += "app"
+    productFlavors {
+        create("toolbox") {
+            dimension = "app"
+        }
+        create("export") {
+            dimension = "app"
+            applicationIdSuffix = ".export"
+            versionNameSuffix = "-export"
         }
     }
 

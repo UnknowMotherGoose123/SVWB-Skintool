@@ -136,6 +136,7 @@ function onState(st) {
   renderCardArt(st);
   renderCardStyle(st);
   renderHomeBar(st);
+  renderClassicBar(st);
   renderFaceBar(st);
   renderTask(st.task);
 
@@ -180,8 +181,13 @@ function renderBanners(st) {
   if (run) $('#runningName').textContent = run;
   const m = st.meta;
   const broken = !!(m && m.broken);
-  $('#bannerMeta').hidden = !broken;
-  if (broken) {
+  const unreadable = !!(m && m.unreadable);
+  $('#bannerMeta').hidden = !broken && !unreadable;
+  if (unreadable) {
+    $('#metaText').textContent = `读不了游戏的资源索引：${m.error || '原因不明'}。`
+      + '请先完全退出游戏（游戏正在更新或运行时文件会被占用），再点「重新扫描」；还不行请把「日志」发给作者。';
+    $('#btnRestoreMeta').hidden = true;
+  } else if (broken) {
     $('#metaText').textContent = m.canRestore
       ? `检测到游戏把资源索引重置了（会要求重新下载约 ${m.needGb} GB）。缓存文件其实都还在，点“一键恢复”即可，不用重新下载。`
       : `检测到游戏把资源索引重置了（会要求重新下载约 ${m.needGb} GB），但没有找到可用的备份，只能在游戏里重新下载。`;
@@ -647,9 +653,9 @@ function renderActions(st) {
   const btn = $('#btnApply');
   const txt = $('#applyText');
   const planN = st.plan.length + (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length
-    + (st.cardFaces || []).length;
+    + (st.cardFaces || []).length + classicPlan(st).length;
   const appliedN = st.applied.length + (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length
-    + (st.homeApplied || []).length + (st.cardFacesApplied || []).length;
+    + (st.homeApplied || []).length + (st.cardFacesApplied || []).length + classicApplied(st).length;
   let label = '一键替换', disabled = blocked;
   if (!planN && !appliedN) { disabled = true; btn.title = '先在上方选好两侧皮肤并加入方案'; }
   else if (!planN && appliedN) { label = '应用（撤销全部替换）'; btn.title = ''; }
@@ -660,6 +666,18 @@ function renderActions(st) {
   btn.disabled = disabled;
   $('#btnRevert').disabled = blocked || (!appliedN && !planN);
   $('#btnCheck').disabled = !st.game.ok || busy;
+  // 免模拟器启动：电脑上找到了合作版启动器才显示；游戏在运行或正在替换时不能点
+  $('#btnLaunch').hidden = !st.game.launcher;
+  $('#btnLaunch').disabled = !!st.game.running || !!st.task;
+}
+
+async function doLaunch() {
+  const b = $('#btnLaunch');
+  b.disabled = true;
+  try {
+    onState(await api('/api/launch', {}));
+    toast('ok', '正在启动游戏', '不经过 MuMu 模拟器，直接启动影之诗高清版。', 5000);
+  } catch (e) { fail(e); b.disabled = false; }
 }
 
 /* 手机竖屏：顶部固定的方案栏（电脑上 CSS 不显示它） */
@@ -673,6 +691,7 @@ function renderMbar(st) {
   const extra = [
     [(st.cardArt || []).length, '张卡面异画'], [Object.keys(st.cardStyle || {}).length, '张卡牌风格'],
     [(st.cardFaces || []).length, '张卡面互换'], [(st.homeSwaps || []).length, '组主页插画'],
+    [classicPlan(st).length, '个一代主战者'],
   ].filter(([n]) => n).map(([n, t]) => `${n} ${t}`);
   const parts = names.concat(extra);
   $('#mbarPlan').textContent = parts.length ? parts.join('，') : '还没有替换方案，先在下面选皮肤';
@@ -727,7 +746,7 @@ function renderFps(st) {
   box.classList.toggle('is-disabled', inp.disabled);
   const tip = [];
   if (f.state === 'unknown') tip.push(`这一版游戏代码认不出来，暂时开不了 120 帧（${f.error || '游戏可能更新了'}）`);
-  else if (on) tip.push('已开启 120 帧：在游戏设置里把「帧率」选成 120 即可', '关掉开关恢复原版 60 帧');
+  else if (on) tip.push('已开启 120 帧：在游戏设置里把「帧率」选成 120 即可', '游戏提示有版本更新时，请先关闭本开关，更新完成后再开启。', '关掉开关恢复原版 60 帧');
   else tip.push('开启后游戏设置里的「帧率」选项变成 120 / 60（原版是 60 / 30）');
   if (f.want && !on && f.state !== 'unknown') tip.push('游戏更新把 120 帧补丁覆盖了，打开开关即可重新开启');
   if (running) tip.push('游戏正在运行，退出游戏后才能切换');
@@ -752,7 +771,8 @@ async function onFpsToggle(e) {
     onState(st);
     const hz = st.fps && st.fps.hz;
     if (on) toast('ok', '已开启 120 帧', '重新打开游戏，在游戏设置里把「帧率」选成 120。'
-      + (hz && hz < 120 ? `你的显示器现在是 ${hz}Hz，要 120Hz 以上才看得出区别。` : ''), 7000);
+      + (hz && hz < 120 ? `你的显示器现在是 ${hz}Hz，要 120Hz 以上才看得出区别。` : '')
+      + ' 注意：游戏提示有版本更新时，请先关闭本开关，更新完成后再开启。', 12000);
     else toast('ok', '已恢复原版 60 帧', '重新打开游戏生效，帧率选项回到 60 / 30。', 5000);
   } else if (S.state) renderFps(S.state);
 }
@@ -761,9 +781,9 @@ async function doApply() {
   const st = S.state;
   if (!st) return;
   const art = (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length
-    + (st.cardFaces || []).length;
+    + (st.cardFaces || []).length + classicPlan(st).length;
   const artApplied = (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length + (st.homeApplied || []).length
-    + (st.cardFacesApplied || []).length;
+    + (st.cardFacesApplied || []).length + classicApplied(st).length;
   if (!st.plan.length && !art && (st.applied.length || artApplied)) { openConfirm(); return; }
   try { onState(await api('/api/apply', {})); } catch (e) { fail(e); }
 }
@@ -887,7 +907,7 @@ async function saveStyles() {
 }
 
 /* ------------------------------------------------------------------ 选项卡 */
-const TAB_PANES = { art: '#cardOverlay', style: '#styleOverlay', face: '#faceOverlay', home: '#homeOverlay' };
+const TAB_PANES = { art: '#cardOverlay', style: '#styleOverlay', face: '#faceOverlay', home: '#homeOverlay', classic: '#classicOverlay' };
 function mountPanes() {
   // 卡面异画 / 卡牌风格 / 主页插画原来是弹窗：把内容搬进主区域左栏，作为选项卡页面
   for (const [k, sel] of Object.entries(TAB_PANES)) {
@@ -903,6 +923,7 @@ function mountPanes() {
   }
 }
 function setTab(t) {
+  // 一代主战者暂时隐藏（语音还没修好），上次停在那个选项卡的也回到主战者换皮
   if (!['skin', 'art', 'style', 'face', 'home'].includes(t)) t = 'skin';
   S.tab = t;
   $('#app').dataset.tab = t;
@@ -915,6 +936,7 @@ function setTab(t) {
     else if (t === 'style') openStyles();
     else if (t === 'home') openHomes();
     else if (t === 'face') openFaces();
+    else if (t === 'classic') openClassic();
   }
   try { localStorage.setItem('svwb.tab', t); } catch (e) { /* 忽略 */ }
 }
@@ -979,6 +1001,106 @@ async function saveHomes() {
   try {
     onState(await api('/api/home_swaps', { pairs: S.homeSel }));
   } catch (e) { fail(e); }
+}
+
+/* ------------------------------------------------------------------ 手机版诊断 */
+async function openDiag() {
+  $('#diagOverlay').hidden = false;
+  $('#diagText').textContent = '正在生成诊断报告，大约要十几秒…';
+  $('#diagSub').textContent = '只读取信息，不会改动任何文件。';
+  $('#diagShare').hidden = !(window.SvApp && window.SvApp.share);
+  $('#diagCopy').disabled = $('#diagShare').disabled = true;
+  try {
+    const r = await api('/api/diag', {});
+    $('#diagText').textContent = r.text;
+    $('#diagSub').textContent = `已生成，另存了一份：${r.path}。点「复制」或「分享」发给帮你排查的人。`;
+  } catch (e) {
+    $('#diagText').textContent = '生成失败：' + (e.message || e);
+  }
+  $('#diagCopy').disabled = $('#diagShare').disabled = false;
+}
+
+/* ------------------------------------------------------------------ 一代（怀旧服）主战者 */
+function classicPlan(st) { return (st && st.classic && st.classic.plan) || []; }
+function classicApplied(st) { return (st && st.classic && st.classic.applied) || []; }
+function classicName(id) { const L = (S.classicById || {})[id]; return L ? L.name : String(id); }
+function wbName(id) { const s = S.byId && S.byId.get(String(id)); return s ? s.name : String(id); }
+function renderClassicBar(st) {
+  const sel = classicPlan(st), done = classicApplied(st);
+  const sum = $('#classicSum');
+  const pk = st.classic && st.classic.pack;
+  if (!pk) sum.textContent = '把怀旧服（初代）的主战者放进二代使用（先导入数据包）';
+  else if (!sel.length && !done.length) sum.textContent = `数据包里有 ${pk.count} 个一代主战者`;
+  else if (pairKey(sel) === pairKey(done)) sum.innerHTML = `<span class="on">${sel.length} 个已生效</span>`;
+  else if (!sel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原样';
+  else sum.innerHTML = `<span class="on">已选 ${sel.length} 个</span> · 点「一键替换」生效`;
+  $('#btnClassic').disabled = !st.game.ok || !!st.task;
+  $('#dotClassic').hidden = pairKey(sel) === pairKey(done);
+  if (S.tab === 'classic' && S.classicPackSeen !== JSON.stringify(pk)) openClassic();
+}
+
+async function openClassic() {
+  const st = S.state || {};
+  const pk = st.classic && st.classic.pack;
+  S.classicPackSeen = JSON.stringify(pk);
+  $('#classicPackText').textContent = pk
+    ? `已导入数据包：${pk.count} 个一代主战者（${Math.round(pk.size / 1048576)} MB，${pk.texts ? '带台词字幕' : '没有台词字幕'}）`
+    : '还没有导入一代主战者数据包（.svpack 文件）';
+  $('#classicImport').textContent = pk ? '换一个数据包…' : '导入数据包…';
+  $('#classicBody').hidden = !pk;
+  $('#classicClear').hidden = !pk;
+  if (!pk) return;
+  S.classicSel = classicPlan(st).map((p) => ({ target: p.target, source: p.source }));
+  S.classicPick = S.classicPick || { a: '', b: '', slot: 'a' };
+  try {
+    const d = await api('/api/classic');
+    S.classic = d.leaders;
+    S.classicById = Object.fromEntries(d.leaders.map((L) => [L.id, L]));
+    S.classicTargets = new Set(d.targets);
+    S.classicSpecial = new Set(d.special || []);
+  } catch (e) { fail(e); return; }
+  const sel = $('#classicClass');
+  const cls = [...new Map(S.classic.map((L) => [L.cls, L.clsName])).entries()].sort((a, b) => a[0] - b[0]);
+  sel.innerHTML = '<option value="">全部职业</option>' + cls.map(([c, n]) => `<option value="${c}">${esc(n)}</option>`).join('');
+  renderClassic();
+}
+
+function renderClassic() {
+  const pk = S.classicPick;
+  const slotA = $('#classicSlotA'), slotB = $('#classicSlotB');
+  slotA.classList.toggle('active', pk.slot === 'a');
+  slotA.classList.toggle('filled', !!pk.a);
+  slotA.querySelector('b').textContent = pk.a ? wbName(pk.a) : '点下面的皮肤';
+  slotB.classList.toggle('active', pk.slot === 'b');
+  slotB.classList.toggle('filled', !!pk.b);
+  slotB.querySelector('b').textContent = pk.b ? classicName(pk.b) : '点下面的主战者';
+  $('#classicAdd').disabled = !pk.a || !pk.b;
+  const plan = new Set((S.state && S.state.plan || []).map((x) => x.target));
+  $('#classicPairs').innerHTML = S.classicSel.map((p, i) => `<span class="home-pair"${plan.has(p.target) ? ' title="这个皮肤在「主战者换皮」里也有方案，以那边为准"' : ''}>${esc(wbName(p.target))} → ${esc(classicName(p.source))}${plan.has(p.target) ? '（以换皮方案为准）' : ''}<button type="button" data-del="${i}" title="移除">×</button></span>`).join('');
+  const q = $('#classicSearch').value.trim();
+  const grid = $('#classicGrid');
+  if (pk.slot === 'a') {
+    const used = new Set(S.classicSel.map((p) => p.target));
+    const list = (S.skins || []).filter((s) => S.classicTargets.has(s.id) && (!q || s.name.includes(q) || s.id.includes(q)));
+    grid.classList.remove('classic-sv1');
+    const sp = S.classicSpecial || new Set();
+    grid.innerHTML = list.length ? list.map((s) => `<button type="button" class="home-tile${pk.a === s.id ? ' is-a' : ''}" data-id="${s.id}"${sp.has(s.id) ? ' title="特殊皮肤：放一代主战者后，进化和超进化改用普通皮肤的通用效果，专属边框也换回普通的"' : ''}>
+      <img src="/img/thumb/${s.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${used.has(s.id) ? '<i class="face-mark">已选</i>' : sp.has(s.id) ? '<i class="face-mark">通用进化</i>' : ''}<span>${esc(s.name)}</span></button>`).join('')
+      : '<div class="plan-empty">没有找到皮肤（皮肤的模型要先在游戏里下载）</div>';
+    $('#classicCount').textContent = `可放一代主战者的二代皮肤 ${list.length} 个 · 已选 ${S.classicSel.length} 组`;
+  } else {
+    const c = $('#classicClass').value;
+    const list = (S.classic || []).filter((L) => (!c || String(L.cls) === c) && (!q || L.name.includes(q) || L.nameJp.includes(q) || L.id.includes(q)));
+    grid.classList.add('classic-sv1');
+    grid.innerHTML = list.length ? list.map((L) => `<button type="button" class="home-tile${pk.b === L.id ? ' is-b' : ''}" data-id="${L.id}" title="${esc(L.name + (L.nameJp ? '（' + L.nameJp + '）' : '') + ' · ' + L.clsName + ' · 语音 ' + L.voices + ' 句' + (L.texts ? '' : ' · 没有台词字幕'))}">
+      <img src="/classic/head/${L.id}.webp" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><span>${esc(L.name)}</span></button>`).join('')
+      : '<div class="plan-empty">没有找到这个主战者</div>';
+    $('#classicCount').textContent = `一代主战者 ${list.length} / ${(S.classic || []).length} 个`;
+  }
+}
+
+async function saveClassic() {
+  try { onState(await api('/api/classic/plan', { pairs: S.classicSel })); } catch (e) { fail(e); }
 }
 
 /* ------------------------------------------------------------------ 卡面互换 */
@@ -1437,6 +1559,51 @@ function bind() {
     renderHomes();
     $('#homeGrid').scrollTop = top;
   });
+  $('#btnDiag').addEventListener('click', openDiag);
+  $('#diagClose').addEventListener('click', () => { $('#diagOverlay').hidden = true; });
+  $('#diagCopy').addEventListener('click', () => {
+    const t = $('#diagText').textContent;
+    let ok = false;
+    try { ok = !!(window.SvApp && window.SvApp.copy(t)); } catch (e) { /* 忽略 */ }
+    if (!ok && navigator.clipboard) { navigator.clipboard.writeText(t).then(() => toast('ok', '已复制', '诊断报告已复制到剪贴板')).catch(() => toast('err', '复制失败', '请长按报告文字手动复制')); return; }
+    toast(ok ? 'ok' : 'err', ok ? '已复制' : '复制失败', ok ? '诊断报告已复制到剪贴板' : '请长按报告文字手动复制');
+  });
+  $('#diagShare').addEventListener('click', () => {
+    try { window.SvApp.share($('#diagText').textContent); } catch (e) { toast('err', '分享失败', '请用「复制」'); }
+  });
+  $('#classicImport').addEventListener('click', async () => {
+    try { onState(await api('/api/classic/import', {})); } catch (e) { fail(e); }
+  });
+  $('#classicClear').addEventListener('click', () => { S.classicSel = []; renderClassic(); saveClassic(); });
+  $('#classicSearch').addEventListener('input', renderClassic);
+  $('#classicClass').addEventListener('change', () => { S.classicPick.slot = 'b'; renderClassic(); });
+  $('#classicSlotA').addEventListener('click', () => { S.classicPick.slot = 'a'; $('#classicSearch').value = ''; renderClassic(); });
+  $('#classicSlotB').addEventListener('click', () => { S.classicPick.slot = 'b'; $('#classicSearch').value = ''; renderClassic(); });
+  $('#classicAdd').addEventListener('click', () => {
+    const { a, b } = S.classicPick;
+    if (!a || !b) return;
+    S.classicSel = S.classicSel.filter((p) => p.target !== a).concat([{ target: a, source: b }]);
+    S.classicPick = { a: '', b: '', slot: 'a' };
+    renderClassic();
+    saveClassic();
+  });
+  $('#classicPairs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-del]');
+    if (!b) return;
+    S.classicSel.splice(Number(b.dataset.del), 1);
+    renderClassic();
+    saveClassic();
+  });
+  $('#classicGrid').addEventListener('click', (e) => {
+    const t = e.target.closest('.home-tile');
+    if (!t || t.disabled) return;
+    const pk = S.classicPick;
+    if (pk.slot === 'a') { pk.a = t.dataset.id; pk.slot = 'b'; $('#classicSearch').value = ''; }
+    else pk.b = t.dataset.id;
+    const top = $('#classicGrid').scrollTop;
+    renderClassic();
+    if (pk.slot === 'b' && !pk.b) $('#classicGrid').scrollTop = 0; else $('#classicGrid').scrollTop = top;
+  });
   $('#faceClear').addEventListener('click', () => { S.faceSel = []; renderFacePick(); saveFaces(); });
   $('#faceSearch').addEventListener('input', renderFaceGrid);
   $('#faceClass').addEventListener('change', renderFaceGrid);
@@ -1519,6 +1686,7 @@ function bind() {
     saveCards();
   });
   $('#btnCheck').addEventListener('click', doCheck);
+  $('#btnLaunch').addEventListener('click', doLaunch);
   $('#verChip').addEventListener('click', onVersionClick);
   $('#fps120').addEventListener('change', onFpsToggle);
   $('#autoRescan').addEventListener('change', async (e) => {

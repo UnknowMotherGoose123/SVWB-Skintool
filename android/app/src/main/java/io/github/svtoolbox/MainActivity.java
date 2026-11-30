@@ -199,9 +199,39 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+        web.addJavascriptInterface(new Bridge(), "SvApp");   // 网页只加载本机 127.0.0.1 的界面
         setContentView(web);
         web.loadUrl(home);
         starting = false;
+    }
+
+    /** 给网页用的小接口：诊断报告的「复制」「分享」。 */
+    private class Bridge {
+        @android.webkit.JavascriptInterface
+        public boolean copy(String text) {
+            try {
+                android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("影之诗工具箱诊断", text));
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        public void share(String text) {
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(Intent.ACTION_SEND);
+                    i.setType("text/plain");
+                    i.putExtra(Intent.EXTRA_SUBJECT, "影之诗工具箱诊断报告");
+                    i.putExtra(Intent.EXTRA_TEXT, text);
+                    startActivity(Intent.createChooser(i, "分享诊断报告"));
+                } catch (Exception ignored) {
+                }
+            });
+        }
     }
 
     // ---------------------------------------------------------------- 工具

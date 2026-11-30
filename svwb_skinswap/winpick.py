@@ -92,3 +92,54 @@ def pick_folder(title='选择文件夹', initial=None, owner=None):
         _release(dlg)
         if hr_init in (0, 1):
             _ole32raw.CoUninitialize()
+
+
+_SETFILETYPES = 4
+
+
+class _FilterSpec(ctypes.Structure):
+    _fields_ = [('pszName', wintypes.LPCWSTR), ('pszSpec', wintypes.LPCWSTR)]
+
+
+def pick_file(title='选择文件', patterns=(('所有文件', '*.*'),), initial=None, owner=None):
+    """弹出“打开文件”对话框，返回选中的文件路径；取消返回 None。patterns：[(说明, '*.svpack;*.zip')]。"""
+    hr_init = _ole32raw.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    if owner is None:
+        owner = _user32.GetForegroundWindow()
+    dlg = ctypes.c_void_p()
+    item = ctypes.c_void_p()
+    folder = ctypes.c_void_p()
+    try:
+        _ole32.CoCreateInstance(ctypes.byref(CLSID_FileOpenDialog), None, CLSCTX_INPROC_SERVER,
+                                ctypes.byref(IID_IFileOpenDialog), ctypes.byref(dlg))
+        opts = wintypes.DWORD()
+        _method(dlg, _GETOPTIONS, ctypes.HRESULT, ctypes.POINTER(wintypes.DWORD))(ctypes.byref(opts))
+        _method(dlg, _SETOPTIONS, ctypes.HRESULT, wintypes.DWORD)(opts.value | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+        specs = (_FilterSpec * len(patterns))(*[_FilterSpec(n, p) for n, p in patterns])
+        _method(dlg, _SETFILETYPES, ctypes.HRESULT, wintypes.UINT, ctypes.POINTER(_FilterSpec))(len(patterns), specs)
+        _method(dlg, _SETTITLE, ctypes.HRESULT, wintypes.LPCWSTR)(title)
+        if initial:
+            try:
+                _shell32.SHCreateItemFromParsingName(initial, None, ctypes.byref(IID_IShellItem), ctypes.byref(folder))
+                _method(dlg, _SETFOLDER, ctypes.HRESULT, ctypes.c_void_p)(folder)
+            except OSError:
+                pass
+        try:
+            _method(dlg, _SHOW, ctypes.HRESULT, wintypes.HWND)(owner)
+        except OSError as ex:
+            if (ex.winerror or 0) & 0xFFFFFFFF == HRESULT_CANCELLED:
+                return None
+            raise
+        _method(dlg, _GETRESULT, ctypes.HRESULT, ctypes.POINTER(ctypes.c_void_p))(ctypes.byref(item))
+        name = ctypes.c_wchar_p()
+        _method(item, _SI_GETDISPLAYNAME, ctypes.HRESULT, wintypes.DWORD, ctypes.POINTER(ctypes.c_wchar_p))(
+            SIGDN_FILESYSPATH, ctypes.byref(name))
+        path = name.value
+        _ole32raw.CoTaskMemFree(name)
+        return path
+    finally:
+        _release(item)
+        _release(folder)
+        _release(dlg)
+        if hr_init in (0, 1):
+            _ole32raw.CoUninitialize()

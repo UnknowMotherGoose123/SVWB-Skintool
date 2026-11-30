@@ -694,3 +694,16 @@ img { user-select: none; -webkit-user-drag: none; }
   .app[data-tab="skin"][data-mstep="review"] .mreview-head { display: flex; }
   .app[data-tab="skin"][data-mstep="review"] .mmore { display: flex; }
 }
+
+/* 一代主战者 */
+.classic-pack { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line); background: rgba(255, 255, 255, .03); font-size: 13px; color: var(--text2); }
+.classic-pack span { flex: 1; min-width: 0; }
+.classic-grid.classic-sv1 { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
+.classic-grid.classic-sv1 .home-tile img { aspect-ratio: 1 / 1; object-fit: contain; background: rgba(0, 0, 0, .25); }
+#classicBody { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+#classicBody[hidden] { display: none; }
+
+/* 手机版诊断报告 */
+.dialog-diag { max-width: 720px; }
+.diag-text { max-height: 55vh; overflow: auto; margin: 0 0 12px; padding: 10px; border-radius: 8px; background: rgba(0, 0, 0, .35);
+  border: 1px solid var(--line); font: 11px/1.45 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all; user-select: text; }

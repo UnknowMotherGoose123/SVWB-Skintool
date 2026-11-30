@@ -3,37 +3,94 @@
 电脑版里只有 Windows 才有的部分，这里换成手机版的做法：
 - 游戏文件读写：经 Shizuku 文件服务（svfs.ShizukuFS）；
 - 游戏是否在运行：Shizuku 以 shell 身份执行 pidof；
-- 游戏目录固定是 Android/data/com.netease.yzs/files，不用选；
+- 游戏目录：自动扫描 Android/data 下的影之诗（国服 com.netease.yzs 优先，也认其它包名和双开用户），不用选；
 - 不检查/下载电脑版 exe 的更新，不弹电脑版的更新公告，不打开资源管理器。
 """
 import os
+import re
 import threading
 
-from svmobile import GAME_DIR, GameFs
+from svmobile import GAME_DIR, GameFs, glist
 
 PKG = 'com.netease.yzs'
 PREFERRED_PORT = 47321
+PKG_WORDS = re.compile(r'(?i)yzs|shadowverse|cygames')
 
 _started = {}
+_current = {'pkg': PKG}
+
+
+def _pkg_of(path):
+    m = re.search(r'/Android/data/([^/]+)', str(path))
+    return m.group(1) if m else PKG
 
 
 def _running(*_a, **_k):
-    return '影之诗' if GameFs.isRunning(PKG) else None
+    return '影之诗' if GameFs.isRunning(_current['pkg']) else None
+
+
+def scan_game_dirs():
+    """手机上找影之诗：各用户（主用户 0、应用双开 999 等）的 Android/data 下，包名带 yzs / shadowverse / cygames、
+    files（或 files/Persistent）里有 meta 和 dat 的。国服 com.netease.yzs、主用户排前面。"""
+    from svwb_skinswap import core
+    users = ['0']
+    try:
+        users += sorted({n for d, _, _, n in (glist('/storage/emulated') or []) if d and n.isdigit() and n != '0'})
+    except Exception:
+        pass
+    found = []
+    for u in users:
+        root = f'/storage/emulated/{u}/Android/data'
+        try:
+            names = [n for d, _, _, n in (glist(root) or []) if d and PKG_WORDS.search(n)]
+        except Exception:
+            names = []
+        for n in sorted(names, key=lambda n: (n != PKG, n)):
+            p = f'{root}/{n}/files'
+            try:
+                if core.find_persistent(p):
+                    found.append(p)
+            except Exception:
+                pass
+    if not found:
+        try:
+            if core.find_persistent(GAME_DIR):
+                found.append(GAME_DIR)
+        except Exception:
+            pass
+    return found
 
 
 def _patch(server, core, fps, data_dir):
     server.game_running = _running
+    # 备份另存一份到游戏数据目录旁边（Android/data/<游戏包名>/svtoolbox_backup/）：卸载工具不会删，卸载游戏才跟着删
+    core.MIRROR = lambda persist, key: f'{os.path.dirname(persist.rstrip("/"))}/svtoolbox_backup/{key}'
     core.game_running = _running
     fps.game_running = lambda game_dir=None: bool(GameFs.isRunning(PKG))
     fps.DATA_DIR = os.path.join(data_dir, 'fps120')
-    server.detect_game_dirs = lambda: [GAME_DIR]
+    server.detect_game_dirs = lambda: scan_game_dirs() or [GAME_DIR]
 
     B = server.Backend
+    _orig_set = B.set_game_dir
+
+    def set_game_dir(self, path, *a, **k):
+        p = str(path).strip().strip('"')
+        if p and GameFs.list(p) is not None and not core.find_persistent(p):
+            raise server.ApiError('这个位置没有影之诗的游戏资源（应有 meta 文件和 dat 文件夹）。'
+                                  '请先打开游戏、登录并等资源下载完，再回来点「重新扫描」')
+        st = _orig_set(self, path, *a, **k)
+        _current['pkg'] = _pkg_of(path)            # 检测“游戏是否在运行”看实际用的那个应用
+        return st
+    B.set_game_dir = set_game_dir
     B.check_app_update = lambda self, auto=False: None
     B._init_whats_new = lambda self: None
 
     def browse(self):
-        return {'path': GAME_DIR, 'state': self.set_game_dir(GAME_DIR, auto_check=False)}
+        """手机上没有选文件夹的对话框：重新扫描，用找到的第一个。"""
+        dirs = scan_game_dirs()
+        if not dirs:
+            raise server.ApiError('手机上没有找到影之诗的游戏资源。请先打开游戏、登录并等资源下载完，再回来点「重新扫描」')
+        return {'path': dirs[0], 'state': self.set_game_dir(dirs[0], auto_check=False)}
 
     def open_path(self, what):
         raise server.ApiError('手机版不能打开文件夹或网页，请在电脑上查看')
@@ -41,7 +98,12 @@ def _patch(server, core, fps, data_dir):
     def can_install(self):
         return False, '手机版不能自动更新，请装新版 APK'
 
+    def diag(self):
+        import svdiag
+        return svdiag.report(self)
+
     B.browse = browse
+    B.diag = diag
     B.open_path = open_path
     B.can_install = can_install
 
@@ -57,6 +119,12 @@ def _phone_web(src, data_dir):
     with open(p, encoding='utf-8') as fp:
         html = fp.read()
     html = html.replace('你的电脑上', '你的手机上').replace('你电脑上', '你手机上').replace('点右边的', '点下面的')
+    # 目录对话框：手机上是自动扫描，「浏览…」改成「重新扫描」
+    html = html.replace('<h2 id="dirTitle">选择影之诗的安装目录</h2>', '<h2 id="dirTitle">影之诗的游戏资源位置</h2>')
+    html = html.replace('选择包含 <code>…_Data</code> 文件夹的那一层，例如 <code>E:\\shadowverse</code>。',
+                        '工具会自动在手机的 Android/data 下查找影之诗（需要先打开过游戏、资源下载完）。'
+                        '找到的位置在下面，点一下就能用；没找到可以点「重新扫描」。')
+    html = html.replace('<use href="#i-folder"/></svg>浏览…</button>', '<use href="#i-refresh"/></svg>重新扫描</button>')
     html = html.replace('content="width=device-width, initial-scale=1"',
                         'content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"')
     with open(p, 'w', encoding='utf-8') as fp:
@@ -88,7 +156,10 @@ def start(data_dir):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     backend.log(f'{server.APP_NAME} 手机版已启动（工具核心 v{server.VERSION}）', 'info')
     try:
-        backend.set_game_dir(GAME_DIR, auto_check=True)
+        dirs = scan_game_dirs()
+        if dirs:
+            backend.log('自动找到影之诗：' + '、'.join(dirs), 'info')
+        backend.set_game_dir(dirs[0] if dirs else GAME_DIR, auto_check=True)
     except Exception as ex:
         backend.game_error = str(ex)
         backend.log(str(ex), 'error')

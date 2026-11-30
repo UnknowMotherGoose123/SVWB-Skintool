@@ -55,12 +55,16 @@ public final class GameFs {
         }
     };
 
+    static final int SERVICE_REV = 2;     // 1：加了只读的 diag(pkg)；2：diag 的日志过滤改了
+
     static Shizuku.UserServiceArgs args() {
         return new Shizuku.UserServiceArgs(new ComponentName(BuildConfig.APPLICATION_ID, FileService.class.getName()))
                 .daemon(false)
                 .processNameSuffix("fs")
                 .debuggable(BuildConfig.DEBUG)
-                .version(BuildConfig.VERSION_CODE);
+                // 文件服务自己的版本：Shizuku 按它判断要不要换掉正在跑的旧服务。
+                // 服务加了方法（如 diag）就把末尾加一，不用为此改 App 的版本号
+                .version(BuildConfig.VERSION_CODE * 100 + SERVICE_REV);
     }
 
     /** 启动文件服务（要先拿到 Shizuku 授权），最多等 timeoutMs 毫秒。 */
@@ -111,6 +115,17 @@ public final class GameFs {
     public static int listTreeFd(String root) throws RemoteException {
         ParcelFileDescriptor pfd = need().listTree(root);
         return pfd == null ? -1 : pfd.detachFd();
+    }
+
+    /** 只读诊断（游戏版本 + 相关系统日志）；文件服务是旧版、没有这个方法时返回说明文字。 */
+    public static String diag(String pkg) {
+        IFileService s = svc;
+        if (s == null) return "文件服务没有启动";
+        try {
+            return s.diag(pkg);
+        } catch (Exception e) {
+            return "文件服务不支持诊断（可能还是旧版服务，重启 Shizuku 或重新打开 App 后再试）：" + e;
+        }
     }
 
     /** 游戏进程是否在运行（文件服务没启动时返回 false）。 */

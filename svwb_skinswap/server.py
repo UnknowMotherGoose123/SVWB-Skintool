@@ -21,11 +21,15 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import fps, updates
+from . import classic
+from . import gamefs
 from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, norm_faces, norm_styles, swap_list, swap_record, PART_KEYS
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗工具箱'
-VERSION = '2.3.3'
+VERSION = '2.3.4'
+# 一代主战者（怀旧服）功能：语音还没修好，2026-11-30 用户要求先隐藏入口（界面里的选项卡和主页那一栏也隐藏了）
+CLASSIC_ENABLED = False
 PREFERRED_PORT = 47321
 CLS_RANK = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 99: 8, 0: 9}
 # 显式指定 MIME，避免 Windows 注册表把 .js/.css 映射错导致页面加载失败
@@ -93,6 +97,9 @@ class Backend:
         self.demo = demo
         self.lock = threading.RLock()
         self.cfg = self._load_cfg()
+        cp = self.cfg.get('classic_pack')
+        if cp and os.path.isfile(cp):
+            self._clean_classic_dir(cp)          # 上次换数据包时没删掉的旧包（当时还被打开着）
         self.sw = None
         self.game_error = None
         self.skins = []
@@ -117,6 +124,11 @@ class Backend:
         self.httpd = None           # main() 里设置；自动更新重启前要先关掉它让出端口
         self.port = None
         self.fps = None            # 120 帧补丁状态（读游戏文件，只在需要时刷新）
+        # 免模拟器启动：MuMu 合作版的启动器（launcher.exe）路径，找不到为 None（手机版也是 None）
+        try:
+            self.launcher = find_launcher(self.cfg.get('launcher_path')) if os.name == 'nt' and not demo else None
+        except Exception:
+            self.launcher = None
         self.whats_new = None       # 刚升级过：这次要弹出的更新公告
         threading.Thread(target=self._watch_game, daemon=True).start()
         if not demo:
@@ -154,6 +166,10 @@ class Backend:
                 self.log(f'已更新到 v{VERSION}' + (f'（之前是 v{last}）' if last else ''), 'ok')
 
         threading.Thread(target=run, daemon=True).start()
+
+    def diag(self):
+        """只读的诊断报告（手机版由 svapp 换成真正的实现）。"""
+        raise ApiError('电脑版没有诊断功能')
 
     def ack_whats_new(self):
         with self.lock:
@@ -269,7 +285,8 @@ class Backend:
                         'dataDir': self.data_dir},
                 'game': {'dir': self.cfg.get('game_dir', ''), 'ok': self.sw is not None,
                          'persist': self.sw.persist if self.sw else None,
-                         'error': self.game_error, 'running': self.running},
+                         'error': self.game_error, 'running': self.running,
+                         'launcher': bool(self.launcher)},
                 'options': {'autoRescan': bool(self.cfg.get('auto_rescan', True))},
                 'plan': [self._plan_item(x) for x in swap_list(plan)],
                 'applied': [self._plan_item(x) for x in swap_list(applied)],
@@ -281,7 +298,9 @@ class Backend:
                           or self._card_faces() != self._card_faces_applied()
                           or (self.sw.keepvoice_effective() if self.sw and not self.demo else [])
                           != (sorted(map(int, self.sw.state.get('card_style_keepvoice') or [])) if self.sw and not self.demo else [])
+                          or self._classic_plan() != self._classic_applied()
                           or bool(self.sw and not self.demo and self.sw.logic_stale())),
+                'classic': self._classic_state(),
                 'cardArt': self._card_art(),
                 'cardArtApplied': self._card_art_applied(),
                 'cardQuiet': [int(c) for c in self.cfg.get('card_quiet') or []],
@@ -322,10 +341,13 @@ class Backend:
         try:
             info = sw.meta_status()
         except Exception as ex:
-            info = {'broken': False, 'error': str(ex)}
+            info = {'broken': False, 'unreadable': True, 'error': str(ex)}
         with self.lock:
             changed = bool(info.get('broken')) != bool(self.meta_info and self.meta_info.get('broken'))
+            new_err = info.get('unreadable') and info.get('error') != (self.meta_info or {}).get('error')
             self.meta_info = info
+        if new_err:
+            self.log(f'读不了游戏的资源索引（meta）：{info.get("error")}', 'error')
         if changed and info.get('broken'):
             self.log(f'检测到游戏的资源索引被重置（游戏会要求重新下载约 {info.get("needGb", 0)} GB）。'
                      + ('缓存文件都还在，点顶部的“一键恢复”即可。' if info.get('canRestore') else '没有找到可用的备份。'), 'error')
@@ -349,7 +371,8 @@ class Backend:
     # ------------------------------------------------------------ game dir
     def set_game_dir(self, path, auto_check=False, quiet=False):
         path = os.path.normpath(str(path).strip().strip('"'))
-        if not path or not os.path.isdir(path):
+        # 经 gamefs 判断：手机版的游戏目录在 Android/data 下，App 进程自己看不到，要走 Shizuku
+        if not path or not gamefs.FS.isdir(path):
             raise ApiError('目录不存在：' + path)
         if not find_persistent(path):
             raise ApiError('这个目录里没有找到影之诗的资源（应包含 *_Data\\Persistent\\meta）。'
@@ -363,6 +386,7 @@ class Backend:
         sw.card_style_keepvoice = [int(c) for c in self.cfg.get('card_style_keepvoice') or []]
         sw.card_style_voice = self.cfg.get('card_style_voice', True) is not False
         sw.card_faces = norm_faces(self.cfg.get('card_faces'))
+        self._sync_classic(sw)
         with self.lock:
             self.sw = sw
             self.game_error = None
@@ -392,6 +416,17 @@ class Backend:
                     self.skins_ver += 1
                 n_ok = sum(1 for s in skins if s['downloaded'])
                 self.log(f'共 {len(skins)} 个主战者皮肤，其中 {n_ok} 个已下载到本地', 'info')
+                try:
+                    bad = sw.untracked_changes()
+                except Exception as ex:
+                    bad = []
+                    self.log(f'检查游戏文件是否被改过时出错：{ex}', 'debug')
+                if bad:
+                    names = {s['id']: s['name'] for s in skins}
+                    who = '、'.join(f'{names.get(sid, sid)}(#{sid})' for sid, _ in bad[:12]) + ('…' if len(bad) > 12 else '')
+                    self.log(f'有 {len(bad)} 个皮肤的游戏文件被改过、但本工具没有它们的备份：{who}。'
+                             '多半是之前替换过、没还原就卸载了旧版工具（旧版的备份随卸载删掉了），所以列表里会出现重复的图，'
+                             '「全部还原」也还原不了它们。请在游戏的设置里修复资源（或重新下载这些资源）后再用本工具。', 'warn')
             except Exception as ex:
                 self.log(f'读取皮肤列表失败：{ex}', 'error')
                 self.log(traceback.format_exc(), 'debug')
@@ -474,7 +509,14 @@ class Backend:
         with self.lock:
             lk = self.img_locks.setdefault(key, threading.Lock())
         with lk:
-            return sw.export_image(kind, sid, os.path.join(self.cache_dir, 'img'))
+            p = sw.export_image(kind, sid, os.path.join(self.cache_dir, 'img'))
+        err = getattr(sw, 'last_image_error', None)
+        if p is None and err and not getattr(self, '_img_error_logged', False):
+            self._img_error_logged = True        # 只记第一次：图片全坏时不刷屏
+            first, _, detail = err.partition('\n')
+            self.log(f'皮肤图片导出失败：{first}', 'error')
+            self.log(detail, 'debug')
+        return p
 
     # ------------------------------------------------------------ plan / options
     def set_plan(self, plan):
@@ -638,6 +680,188 @@ class Backend:
     def _has_cards(self):
         return bool(self.cfg.get('card_art') or self.cfg.get('card_style') or self.cfg.get('card_faces'))
 
+    # ------------------------------------------------------------ 一代（怀旧服）主战者
+    def _classic_pack(self):
+        p = self.cfg.get('classic_pack')
+        cur = getattr(self, '_cpack', None)
+        if not p or not os.path.isfile(p):
+            return None
+        if cur is not None and cur.path == p:
+            return cur
+        try:
+            self._cpack = classic.Pack(p)
+        except Exception as ex:
+            self.log(f'一代主战者数据包读不了：{ex}', 'error')
+            self._cpack = None
+        return self._cpack
+
+    def _classic_plan(self):
+        if not CLASSIC_ENABLED:
+            return []                    # 入口隐藏期间：已存的一代主战者方案不生效，下次替换会把它们还原
+        pk = self._classic_pack()
+        out, seen = [], set()
+        for x in self.cfg.get('classic') or []:
+            a, c = str(x[0]), str(x[1])
+            if a in seen or not pk or c not in pk.leaders:
+                continue
+            seen.add(a)
+            out.append([a, c])
+        return out
+
+    def _classic_applied(self):
+        if not self.sw or self.demo:
+            return []
+        return [[str(a), str(c)] for a, c in self.sw.state.get('classic') or []]
+
+    def _sync_classic(self, sw):
+        if sw is None:
+            return
+        sw.classic_pack = self._classic_pack()
+        sw.classic = self._classic_plan()
+
+    def _classic_name(self, cid):
+        pk = self._classic_pack()
+        L = pk.leaders.get(str(cid)) if pk else None
+        return classic.leader_name(L) if L else str(cid)
+
+    def _classic_state(self):
+        pk = self._classic_pack()
+        return {'pack': {'count': len(pk.leaders), 'made': pk.meta.get('made', ''), 'size': os.path.getsize(pk.path),
+                         'texts': bool(pk.meta.get('texts'))} if pk else None,
+                'plan': [{'target': a, 'source': c} for a, c in self._classic_plan()],
+                'applied': [{'target': a, 'source': c} for a, c in self._classic_applied()],
+                'importing': bool(self.task and self.task.get('kind') == 'import')}
+
+    def classic_payload(self):
+        pk = self._classic_pack()
+        if not pk:
+            return {'leaders': [], 'targets': []}
+        leaders = []
+        for L in pk.meta.get('leaders', []):
+            leaders.append({'id': str(L['id']), 'name': classic.leader_name(L), 'nameJp': (L.get('name') or {}).get('jpn', ''),
+                            'cls': L.get('clan', 0), 'clsName': classic.CLASS_ZH.get(L.get('clan', 0), '其他'),
+                            'voices': len(L.get('voices') or {}), 'texts': len(L.get('text') or {}),
+                            'imgs': sorted(k for k in ('head', 'thumb', 'profile', 'base') if k in L.get('files', {}))})
+        # 全部已下载的皮肤都能放；特殊皮肤（豪华进化/专属边框/模型自带进化演出）会借普通皮肤的模型当底子
+        targets = [s['id'] for s in self.skins if s.get('downloaded')]
+        special = [s['id'] for s in self.skins if s.get('downloaded')
+                   and not (s.get('skinType') in (0, 3) and not s.get('hasEvolve'))]
+        return {'leaders': leaders, 'targets': targets, 'special': special}
+
+    def classic_image(self, cid, key):
+        pk = self._classic_pack()
+        L = pk.leaders.get(str(cid)) if pk else None
+        if not L or key not in ('head', 'thumb', 'profile', 'base', 'win', 'lose', 'log') or key not in L.get('files', {}):
+            return None
+        return pk.read(L['files'][key])
+
+    def _clean_classic_dir(self, keep):
+        """删掉工具目录里不再使用的旧数据包（删不掉的——还被打开着——下次启动时再删）。"""
+        d = os.path.join(self.data_dir, 'classic')
+        try:
+            names = os.listdir(d)
+        except OSError:
+            return
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.normcase(p) != os.path.normcase(keep or '') and (n.endswith('.svpack') or n.endswith('.svpack.tmp')):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    def import_classic(self, path=None):
+        """导入一代主战者数据包：复制到工具的数据目录（原文件可以删掉）。"""
+        if not path and os.name != 'nt':
+            raise ApiError('手机版暂时不能导入一代主战者数据包，请在电脑版里使用')
+        if not path:
+            result = {}
+
+            def dlg():
+                try:
+                    from .winpick import pick_file
+                    result['path'] = pick_file('选择一代主战者数据包', (('一代主战者数据包', '*.svpack'), ('所有文件', '*.*')))
+                except Exception as ex:
+                    result['error'] = str(ex)
+            t = threading.Thread(target=dlg, daemon=True)
+            t.start()
+            t.join()
+            if result.get('error'):
+                raise ApiError('无法打开文件选择框：' + result['error'], 500)
+            path = result.get('path')
+            if not path:
+                return self.state()
+        path = os.path.normpath(str(path).strip().strip('"'))
+        try:
+            pk = classic.Pack(path)
+            n = len(pk.leaders)
+            pk.close()
+        except Exception as ex:
+            raise ApiError(f'这不是一代主战者数据包，或文件已损坏：{ex}')
+        dst_dir = os.path.join(self.data_dir, 'classic')
+        cur = self.cfg.get('classic_pack') or ''
+
+        def fn():
+            os.makedirs(dst_dir, exist_ok=True)
+            dst = path
+            if os.path.normcase(os.path.dirname(os.path.abspath(path))) != os.path.normcase(os.path.abspath(dst_dir)):
+                # 每次导入存成新文件名再切换，不覆盖旧文件：旧数据包这时多半还被打开着（界面在刷新头像），
+                # Windows 上覆盖打开中的文件会报「拒绝访问」（WinError 5）
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                dst = os.path.join(dst_dir, f'classic-{stamp}.svpack')
+                k = 1
+                while os.path.exists(dst):
+                    k += 1
+                    dst = os.path.join(dst_dir, f'classic-{stamp}-{k}.svpack')
+                tmp = dst + '.tmp'
+                total = os.path.getsize(path)
+                done = 0
+                with open(path, 'rb') as fi, open(tmp, 'wb') as fo:
+                    while True:
+                        b = fi.read(8 << 20)
+                        if not b:
+                            break
+                        fo.write(b)
+                        done += len(b)
+                        self._progress(done, total, f'正在复制数据包 {done >> 20} / {total >> 20} MB')
+                os.replace(tmp, dst)
+            with self.lock:
+                self.cfg['classic_pack'] = dst
+                self._save_cfg()
+                old = getattr(self, '_cpack', None)
+                self._cpack = None
+            if old is not None and old.path != dst:
+                old.close()
+            self._sync_classic(self.sw)
+            if cur and os.path.normcase(cur) != os.path.normcase(dst):
+                self._clean_classic_dir(dst)
+            msg = f'已导入一代主战者数据包：{n} 个主战者'
+            self.log(msg, 'ok')
+            return msg, {}
+        return self._start_task('import', '导入数据包', fn)
+
+    def set_classic(self, pairs):
+        if not isinstance(pairs, list):
+            raise ApiError('pairs 必须是列表')
+        pk = self._classic_pack()
+        if not pk:
+            raise ApiError('请先导入一代主战者数据包')
+        ok_targets = set(self.classic_payload()['targets'])
+        out, seen = [], set()
+        for p in pairs:
+            a, c = str(p.get('target', '')), str(p.get('source', ''))
+            if not a or a in seen or c not in pk.leaders:
+                continue
+            if ok_targets and a not in ok_targets:
+                raise ApiError(f'{self._name(a)} 不能放一代主战者（这个皮肤的模型还没下载）')
+            seen.add(a)
+            out.append([a, c])
+        with self.lock:
+            self.cfg['classic'] = out
+            self._save_cfg()
+        self._sync_classic(self.sw)
+        return self.state()
+
     def _kick_precompute(self, swaps):
         """选好方案就在后台预先算好（结果进缓存），点“一键替换”时只剩写文件。"""
         if self.demo or not self.sw or not swaps:
@@ -742,7 +966,8 @@ class Backend:
         self._require_game()
         self._require_idle()
         swaps = self._engine_swaps()
-        if not swaps and not self._has_cards():
+        self._sync_classic(self.sw)
+        if not swaps and not self._has_cards() and not self._classic_plan():
             return self._start_task('revert', '还原', self._do_revert)
         art = self._card_art()
         sty = self._card_style()
@@ -750,7 +975,8 @@ class Backend:
                                            f'{self._name(a)} → {self._name(b)}' + ('' if parts is None else f'（只替换 {len(parts)} 部分）'))
                                           for a, b, parts in swap_list(swaps)] + ([f'卡面异画 {len(art)} 张'] if art else [])
                                          + ([f'卡牌风格 {len(sty)} 张'] if sty else [])
-                                         + ([f'卡面互换 {len(self._card_faces())} 张'] if self._card_faces() else [])), 'info')
+                                         + ([f'卡面互换 {len(self._card_faces())} 张'] if self._card_faces() else [])
+                                         + [f'一代主战者 {self._classic_name(c)} → {self._name(a)}' for a, c in self._classic_plan()]), 'info')
         return self._start_task('apply', '替换', lambda: self._do_apply(swaps))
 
     def revert(self, clear_plan=True):
@@ -890,6 +1116,31 @@ class Backend:
         except ApiError as ex:
             self.log(str(ex), 'warn')
 
+    def launch_game(self):
+        """不经过 MuMu 模拟器，直接用合作版启动器启动影之诗高清版（做法同桌面的「影之诗高清版（免模拟器）」快捷方式）。"""
+        if os.name != 'nt' or self.demo:
+            raise ApiError('只有电脑版能直接启动游戏')
+        exe = find_launcher(self.cfg.get('launcher_path'))
+        self.launcher = exe
+        if not exe:
+            raise ApiError('没找到影之诗高清版的启动器（MuMuGamePartnership\\Shadowverse\\launcher.exe），'
+                           '请确认装过「MuMu模拟器x影之诗高清版」')
+        if self.task:
+            raise ApiError('正在替换或还原，等它完成后再启动游戏')
+        run = game_running()
+        if run:
+            raise ApiError(f'游戏已经在运行了（{run}）')
+        ver = self.cfg.get('launcher_ver') or LAUNCHER_VER
+        arg = f'authToken=Shadowverse_{ver}_{launcher_token()}'
+        try:
+            subprocess.Popen([exe, arg], cwd=os.path.dirname(exe), env=clean_env(),
+                             creationflags=0x00000008 | 0x00000200, close_fds=True,      # 独立进程，工具关了游戏照常
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as ex:
+            raise ApiError(f'启动失败：{ex}')
+        self.log(f'已启动游戏（免模拟器）：{exe}', 'ok')
+        return self.state()
+
     def set_fps(self, on):
         g = self.cfg.get('game_dir') or ''
         if self.demo:
@@ -929,6 +1180,7 @@ class Backend:
         if on:
             self.log(('游戏更新覆盖了 120 帧补丁，已自动重新开启' if auto else '已开启 120 帧')
                      + '。重新打开游戏，在游戏设置里把「帧率」选成 120 即可', 'ok')
+            self.log('注意：游戏提示有版本更新时，请先关闭「120 帧」开关，更新完成后再开启', 'warn')
         else:
             self.log('已恢复原版 60 帧，重新打开游戏生效（游戏设置里的帧率回到 60 / 30 两档）', 'ok')
 
@@ -1115,7 +1367,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(b.preview((qs.get('target') or [''])[0], (qs.get('source') or [''])[0]))
                 if path == '/api/detect':
                     return self._json({'dirs': b.detect()})
+                if path == '/api/classic':
+                    return self._json(b.classic_payload())
                 raise ApiError('未知接口', 404)
+            m = re.fullmatch(r'/classic/([a-z]+)/(\d{1,10})\.webp', path)
+            if m:
+                data = b.classic_image(m.group(2), m.group(1))
+                if data is None:
+                    return self._send(404, b'', 'image/webp')
+                return self._send(200, data, 'image/webp', {'Cache-Control': 'max-age=86400'})
             m = re.fullmatch(r'/img/([a-z]+)/(\d{1,10})(?:\.webp)?', path)
             if m:
                 return self._image(m.group(1), m.group(2))
@@ -1144,7 +1404,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         with open(p, 'rb') as fp:
             data = fp.read()
-        self._send(200, data, 'image/webp', {'Cache-Control': 'max-age=86400', 'ETag': etag})
+        ctype = 'image/png' if p.endswith('.png') else 'image/webp'      # 手机版的 Pillow 存不了 WebP，存的是 PNG
+        self._send(200, data, ctype, {'Cache-Control': 'max-age=86400', 'ETag': etag})
 
     def _static(self, path):
         if path in ('', '/'):
@@ -1177,8 +1438,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.set_plan(body.get('plan')))
             if path == '/api/fps':
                 return self._json(b.set_fps(bool(body.get('on'))))
+            if path == '/api/launch':
+                return self._json(b.launch_game())
             if path == '/api/options':
                 return self._json(b.set_options(body))
+            if path == '/api/classic/import':
+                return self._json(b.import_classic(body.get('path')))
+            if path == '/api/classic/plan':
+                return self._json(b.set_classic(body.get('pairs')))
             if path == '/api/home_swaps':
                 return self._json(b.set_home_swaps(body.get('pairs')))
             if path == '/api/card_faces':
@@ -1199,6 +1466,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.install_update())
             if path == '/api/whats_new/ack':
                 return self._json(b.ack_whats_new())
+            if path == '/api/diag':
+                return self._json(b.diag())
             if path == '/api/restore_meta':
                 return self._json(b.restore_meta())
             if path == '/api/open':
@@ -1279,6 +1548,36 @@ def restart_args(port):
         elif not a.startswith('--port='):
             args.append(a)
     return args + (['--port', str(port)] if port else [])
+
+
+LAUNCHER_SUB = os.path.join('MuMuGamePartnership', 'Shadowverse', 'launcher.exe')
+LAUNCHER_VER = '1.0.5'            # authToken 里的版本号（照用户桌面「影之诗高清版（免模拟器）」快捷方式），可在配置 launcher_ver 改
+
+
+def find_launcher(saved=None):
+    """MuMu 合作版影之诗的启动器：配置里记的 → Program Files 各目录 → 各盘根目录 / Program Files / Games 下。"""
+    cands = [saved] if saved else []
+    for env in ('ProgramFiles(x86)', 'ProgramFiles', 'ProgramW6432'):
+        v = os.environ.get(env)
+        if v:
+            cands.append(os.path.join(v, LAUNCHER_SUB))
+    import string
+    for letter in string.ascii_uppercase[2:]:
+        root = f'{letter}:\\'
+        if not os.path.exists(root):
+            continue
+        for sub in ('', 'Program Files (x86)', 'Program Files', 'Games'):
+            cands.append(os.path.join(root, sub, LAUNCHER_SUB))
+    for p in cands:
+        if p and os.path.isfile(p):
+            return os.path.normpath(p)
+    return None
+
+
+def launcher_token(t=None):
+    """启动器的口令：当天日期 yyyyMMdd 的每个字符和 0x5A 异或后写成两位十六进制（大写）。"""
+    day = time.strftime('%Y%m%d', time.localtime(t))
+    return ''.join('%02X' % (ord(c) ^ 0x5A) for c in day)
 
 
 def clean_env():
@@ -1395,6 +1694,23 @@ def selftest(args):
                         sk = spine.Skel(script)
                         lines.append(f'spine={name} {sk.version} skins={sk.skin_names()} anims={len(sk.animations)}')
             break
+        # 一代主战者：语音解码（HCA，要 numpy）和骨骼转换（Spine 3.8 → 4.2）
+        try:
+            import numpy
+            from . import classic as _classic, hca as _hca
+            lines.append(f'numpy={numpy.__version__}')
+            cp = Backend(data_dir)._load_cfg().get('classic_pack')
+            if cp and os.path.isfile(cp):
+                pk = _classic.Pack(cp)
+                L = next(iter(pk.leaders.values()))
+                sr, pcm = _hca.decode_acb(pk.read(next(iter(L['voices'].values()))), _hca.SHADOWVERSE_KEY)
+                sk = _classic.build_skeleton(json.loads(pk.read(L['files']['skel']).decode('utf-8-sig')),
+                                             (L.get('frame') or {}).get('head'), 'class', ['00_idle'])
+                lines.append(f'classic={len(pk.leaders)} 个；语音 {sr}Hz {len(pcm) / sr:.1f}s；骨骼 {len(sk["bones"])} 根')
+            else:
+                lines.append('classic=没有导入数据包')
+        except Exception as ex:
+            lines.append(f'classic 失败：{ex!r}')
         # 模型自带的进化时间轴/特效并进模型主文件：导演组件要能在文件内找到时间轴
         from .core import model_bound
         from .texfit import merge_cabs

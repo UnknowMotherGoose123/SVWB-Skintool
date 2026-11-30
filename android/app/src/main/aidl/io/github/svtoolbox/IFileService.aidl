@@ -30,4 +30,8 @@ interface IFileService {
 
     // Whether a process of this package is running (pidof, run as shell)
     boolean isRunning(String pkg) = 9;
+
+    // Read-only diagnostics for a package: "dumpsys package" version lines and
+    // "logcat -d" lines about hotfix / HybridCLR / frame rate. Fixed commands only.
+    String diag(String pkg) = 10;
 }

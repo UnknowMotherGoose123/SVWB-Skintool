@@ -53,9 +53,12 @@ class _Asm:
         opt = pe + 24
         dd = opt + (96 if struct.unpack_from('<H', r, opt)[0] == 0x10B else 112)
         self.sections = []
+        self.sec_hdrs = []                     # (节名, 节头在文件里的偏移, VirtualSize, VA, SizeOfRawData, PointerToRawData)
         for i in range(nsec):
-            vsz, va, rsz, rptr = struct.unpack_from('<IIII', r, opt + opt_size + 40 * i + 8)
+            h = opt + opt_size + 40 * i
+            vsz, va, rsz, rptr = struct.unpack_from('<IIII', r, h + 8)
             self.sections.append((va, max(vsz, rsz), rptr))
+            self.sec_hdrs.append((bytes(r[h:h + 8]).rstrip(b'\0').decode('latin1'), h, vsz, va, rsz, rptr))
         cli_rva = struct.unpack_from('<I', r, dd + 14 * 8)[0]
         if not cli_rva:
             raise HotfixError('不是 .NET 程序集')
@@ -220,7 +223,71 @@ def _points(a):
         raise HotfixError(f'手牌那段代码找到 {len(found)} 处，和预期不一样（游戏代码可能更新了）')
     off, orig, cur = found[0]
     out.append(('手牌人物动画', off, orig, b'\x26\x00', cur))
+    out += _premium_points(a, ms, callee)
     return out
+
+
+PREMIUM = 'IsHighPremiumCard'
+# 原版 CardUtils.IsHighPremiumCard(int cardId)（30 字节）：
+#   ldarg.0; brtrue.s +2; ldc.i4.0; ret; call MasterData.get_Instance; callvirt get_CardMaster; ldarg.0;
+#   callvirt FindByCardId; callvirt get_FoilType; ldc.i4.2; ceq; ret
+PREMIUM_HEAD = b'\x02\x2d\x02\x16\x2a\x28'
+PREMIUM_TAIL = b'\x18\xfe\x01\x2a'
+
+
+def _premium_points(a, ms, callee):
+    """高级异画判断：IsHighPremiumCard(id) 改成先 id = ConvertStarterToCardIdInt(id) 再按原逻辑判断。
+    为什么：卡面异画原来靠把普通卡/闪卡的 FoilType 改成 2 让游戏走异画显示，但 FoilType 也决定能不能合成
+    （CardListDataSet.SelectCraftEntries：FoilType 非 0 的卡要先拥有才列进合成），没有这张卡就合成不了。
+    现在 FoilType 不改，只靠主数据的“普通卡 → 异画卡”映射，让“是不是高级异画”的判断认成异画。
+    原版映射表 740 行映射前后的 FoilType==2 完全一致，所以不加映射行时和原版等价。
+    新方法体比原来长 8 字节，原地放不下：写进 .text 节末尾的空余（文件里本来是 0），
+    MethodDef 的 RVA 指过去，.text 的 VirtualSize 加上它的长度。三处都是普通的字节替换，可以原样还原。"""
+    rows = [(row, rva) for row, (nm, rva) in ms.items() if nm == PREMIUM]
+    if len(rows) != 1:
+        raise HotfixError('找不到判断高级异画的函数（游戏代码可能更新了）')
+    row, rva = rows[0]
+    text = next((s for s in a.sec_hdrs if s[0] == '.text'), None)
+    if not text:
+        raise HotfixError('找不到代码段')
+    name, hoff, vsz, va, rsz, rptr = text
+    rva_off = a.m_start + (row - 1) * a.m_size          # MethodDef 行开头 4 字节就是 RVA
+    off, n = a.code(rva)
+    body = bytes(a.raw[off:off + n])
+    # 已经打过：RVA 指向的方法体就是我们写的（开头 ldarg.0; call Convert; starg.s 0）
+    mine = body[:8] == b'\x02\x28' + struct.pack('<I', callee) + b'\x10\x00'
+    if mine:
+        orig_il = body[13:]                              # 新方法体后半段就是原方法体去掉开头 5 字节
+        new_body = bytes(a.raw[off - 1:off + n])
+        body_rva = rva
+        cur_rva = rva
+        # 新方法体起点 = 原来的 .text 末尾；VirtualSize 原值 = 新方法体的 RVA - VA
+        orig_vsz = body_rva - va
+    else:
+        if n != 30 or body[:6] != PREMIUM_HEAD or body[-4:] != PREMIUM_TAIL:
+            raise HotfixError('判断高级异画的函数和预期不一样（游戏代码可能更新了）')
+        orig_il = body[5:]
+        body_rva = va + (vsz + 3) // 4 * 4
+        cur_rva = rva
+        orig_vsz = vsz
+        il = b'\x02\x28' + struct.pack('<I', callee) + b'\x10\x00' + b'\x02\x2d\x02\x16\x2a' + orig_il
+        new_body = bytes([(len(il) << 2) | 2]) + il
+    end = body_rva - va + len(new_body)
+    if end > rsz:
+        raise HotfixError('代码段末尾没有空余放新的函数')
+    body_off = rptr + body_rva - va
+    cur_body = bytes(a.raw[body_off:body_off + len(new_body)])
+    if not mine and cur_body != b'\x00' * len(new_body):
+        raise HotfixError('代码段末尾的空余已被占用')
+    new_vsz = max(orig_vsz, end)
+    cur_vsz = struct.unpack_from('<I', a.raw, hoff + 8)[0]
+    orig_rva = struct.unpack_from('<I', a.raw, rva_off)[0] if not mine else None
+    pts = [('高级异画判断：新函数', body_off, None if mine else b'\x00' * len(new_body), new_body, cur_body),
+           ('高级异画判断：代码段长度', hoff + 8, None if cur_vsz == new_vsz else struct.pack('<I', orig_vsz),
+            struct.pack('<I', new_vsz), struct.pack('<I', cur_vsz)),
+           ('高级异画判断：函数入口', rva_off, None if mine else struct.pack('<I', orig_rva),
+            struct.pack('<I', body_rva), struct.pack('<I', cur_rva))]
+    return pts
 
 
 HOME_TYPE = ('Wizard2.View', 'HomeView')

@@ -60,6 +60,7 @@
       <button class="tab" type="button" data-tab="style">卡牌风格<i class="tab-dot" id="dotStyle" hidden></i></button>
       <button class="tab" type="button" data-tab="face">卡面互换<i class="tab-dot" id="dotFace" hidden></i></button>
       <button class="tab" type="button" data-tab="home">主页插画<i class="tab-dot" id="dotHome" hidden></i></button>
+      <button class="tab" type="button" data-tab="classic" hidden>一代主战者<i class="tab-dot" id="dotClassic" hidden></i></button>
     </nav>
 
     <button id="dirChip" class="dir-chip" type="button" title="更换游戏目录">
@@ -80,9 +81,11 @@
         <span class="switch-track"><span class="switch-thumb"></span></span>
         <span class="switch-label">启动时自动重新扫描</span>
       </label>
+      <button class="btn btn-ghost" id="btnLaunch" type="button" hidden title="不经过 MuMu 模拟器，直接启动影之诗高清版"><svg class="ico"><use href="#i-game"/></svg>启动游戏</button>
       <button class="btn btn-ghost" id="btnCheck" type="button" title="游戏更新后，检查替换是否仍然有效"><svg class="ico"><use href="#i-refresh"/></svg>检查替换</button>
       <button class="btn btn-ghost" id="btnLog" type="button"><svg class="ico"><use href="#i-log"/></svg>日志<span class="count" id="logBadge" hidden>0</span></button>
       <button class="btn btn-ghost only-phone" id="btnHelp" type="button">使用说明</button>
+      <button class="btn btn-ghost only-phone" id="btnDiag" type="button">诊断</button>
     </div>
   </header>
 
@@ -218,6 +221,10 @@
         <div class="cardart-bar" id="homeBar">
           <div class="cardart-text"><b>主页插画</b><span id="homeSum">把你装备的主页插画显示成其它任意一张</span></div>
           <button class="btn btn-ghost btn-sm" id="btnHome" type="button" data-goto="home">去设置</button>
+        </div>
+        <div class="cardart-bar" id="classicBar" hidden>
+          <div class="cardart-text"><b>一代主战者</b><span id="classicSum">把怀旧服（初代）的主战者放进二代使用</span></div>
+          <button class="btn btn-ghost btn-sm" id="btnClassic" type="button" data-goto="classic">去设置</button>
         </div>
         <button class="btn btn-gold btn-lg" id="btnApply" type="button"><svg class="ico"><use href="#i-bolt"/></svg><span id="applyText">一键替换</span></button>
         <button class="btn btn-danger-ghost" id="btnRevert" type="button"><svg class="ico"><use href="#i-undo"/></svg>全部还原</button>
@@ -391,6 +398,50 @@
       <div class="home-grid" id="homeGrid"><div class="detected-loading"><div class="spinner"></div>正在读取主页插画…</div></div>
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="homeClear" type="button">全部清空</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 一代主战者 ================= -->
+  <div class="overlay" id="classicOverlay" hidden>
+    <div class="dialog dialog-cards dialog-home dialog-classic" role="dialog" aria-modal="true" aria-labelledby="classicTitle">
+      <h2 id="classicTitle">一代（怀旧服）主战者</h2>
+      <p class="dialog-sub">把初代影之诗的主战者放进二代：战斗里的动画模型、匹配和选择界面的立绘、头像，以及对战语音和台词字幕都换成一代的。先在游戏里装备一个你有的皮肤（哪个都行），在这里点「我装备的」、选它，再点「换成」、选一代主战者，点「加入」。进化和超进化统一使用普通皮肤的通用效果；选的是带专属进化演出或专属边框的皮肤时（格子上标「通用进化」），这些专属效果也会换回普通的。只改你电脑上的显示，对手看到的仍是你实际装备的皮肤。改动自动保存，点右边的「一键替换」生效。</p>
+      <div class="classic-pack" id="classicPack">
+        <span id="classicPackText">还没有导入一代主战者数据包</span>
+        <button type="button" class="btn btn-violet btn-sm" id="classicImport">导入数据包…</button>
+      </div>
+      <div id="classicBody" hidden>
+        <div class="home-pick">
+          <button type="button" class="home-slot" id="classicSlotA" data-slot="a"><small>我装备的（二代皮肤）</small><b>点下面的皮肤</b></button>
+          <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
+          <button type="button" class="home-slot" id="classicSlotB" data-slot="b"><small>换成（一代主战者）</small><b>点下面的主战者</b></button>
+          <button type="button" class="btn btn-gold btn-sm" id="classicAdd" disabled>加入</button>
+        </div>
+        <div class="home-pairs" id="classicPairs"></div>
+        <div class="card-tools">
+          <input id="classicSearch" type="text" placeholder="搜索名字 / 编号" spellcheck="false">
+          <select id="classicClass" class="face-class"><option value="">全部职业</option></select>
+          <span class="card-count" id="classicCount"></span>
+        </div>
+        <div class="home-grid classic-grid" id="classicGrid"></div>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="classicClear" type="button">全部清空</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 手机版诊断报告（只读，排查 120 帧不生效、图片不显示等问题） -->
+  <div class="overlay" id="diagOverlay" hidden>
+    <div class="dialog dialog-help dialog-diag" role="dialog" aria-modal="true" aria-labelledby="diagTitle">
+      <h2 id="diagTitle">诊断报告</h2>
+      <p class="dialog-sub" id="diagSub">只读取信息，不会改动任何文件。生成后点「复制」或「分享」发给帮你排查的人。</p>
+      <pre class="diag-text" id="diagText"></pre>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="diagClose" type="button">关闭</button>
+        <button class="btn btn-ghost" id="diagCopy" type="button">复制</button>
+        <button class="btn btn-gold" id="diagShare" type="button">分享</button>
       </div>
     </div>
   </div>

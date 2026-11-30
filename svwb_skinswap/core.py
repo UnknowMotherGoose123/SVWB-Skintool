@@ -35,6 +35,8 @@ from . import spine  # noqa: E402
 from . import usm  # noqa: E402
 from . import hotfix  # noqa: E402
 from . import gamefs  # noqa: E402   游戏目录的读写都经过它（手机版换成走 Shizuku 的实现）
+from . import intl  # noqa: E402     国际服：meta 是加密的，先解出一份普通 SQLite 副本再读
+from . import classic  # noqa: E402  初代（怀旧服）主战者移植
 
 UnityPy.config.FALLBACK_UNITY_VERSION = "2022.3.0f1"
 
@@ -185,7 +187,8 @@ FRAME_PARTS = ('battle_ui', 'evo_point')
 #   5：图片 Sprite 区域/网格跟着来源换；放不下先降分辨率（旧版降颜色精度，卡面出色块）
 #   6：卡牌风格和卡面异画同时选时，风格的改动被异画那步覆盖（v2.2.0 的 bug，只比主数据）
 #   7：主页插画原本没有语音时借用来源插画的语音包（主数据加映射行，只比主数据）
-APPLY_LOGIC = 7
+#   8：卡面异画不再改 FoilType（改了会合成不了没有的卡），改用代码补丁判断高级异画
+APPLY_LOGIC = 8
 MERGE_LOGIC = 4
 IMAGE_LOGIC = 5
 
@@ -315,7 +318,44 @@ def detect_game_dirs():
         for c in cands:
             if os.path.isdir(c) and find_persistent(c):
                 found.append(os.path.normpath(c))
+    # 国际服：Epic 的已装游戏清单里记着安装位置（默认在 C:\Program Files\Epic Games 下，上面的扫描找不到）；Steam 库同理
+    for p in _launcher_game_dirs():
+        if p not in found and find_persistent(p):
+            found.append(p)
     return found
+
+
+def _launcher_game_dirs():
+    """Epic / Steam 启动器登记的影之诗安装目录（国际服）。读不到就返回空列表。"""
+    out = []
+    try:
+        import json
+        mani = os.path.join(os.environ.get('ProgramData', r'C:\ProgramData'), 'Epic', 'EpicGamesLauncher', 'Data', 'Manifests')
+        if os.path.isdir(mani):
+            for f in os.listdir(mani):
+                if not f.endswith('.item'):
+                    continue
+                try:
+                    with open(os.path.join(mani, f), encoding='utf-8') as fp:
+                        j = json.load(fp)
+                except Exception:
+                    continue
+                name = f"{j.get('DisplayName', '')} {j.get('AppName', '')} {j.get('InstallLocation', '')}".lower()
+                if 'shadowverse' in name and j.get('InstallLocation'):
+                    out.append(os.path.normpath(j['InstallLocation']))
+    except Exception:
+        pass
+    import string
+    for letter in string.ascii_uppercase[2:]:
+        for sub in (r'Program Files (x86)\Steam', 'SteamLibrary', 'Steam'):
+            common = os.path.join(f'{letter}:\\', sub, 'steamapps', 'common')
+            try:
+                for x in os.listdir(common):
+                    if 'shadowverse' in x.lower():
+                        out.append(os.path.normpath(os.path.join(common, x)))
+            except OSError:
+                continue
+    return out
 
 
 # ======================================================================= helpers
@@ -542,6 +582,17 @@ def sha1(b: bytes) -> str:
     return hashlib.sha1(b).hexdigest()
 
 
+def content_name(b: bytes) -> str:
+    """游戏缓存文件按内容命名：索引里的名字 h = 文件（加密后）MD5 的 base32 前 26 位。和 h 对不上就是被改过。"""
+    import base64
+    return base64.b32encode(hashlib.md5(b).digest()).decode()[:26]
+
+
+# 手机版：卸载工具也不丢的备份放在哪（persist 目录, 存档键）→ 目录；电脑版为 None（备份就在工具数据目录里）
+MIRROR = None
+MIRROR_STATE = 'state.json'
+
+
 class SkinSwapper:
     def __init__(self, game_dir, state_dir, log=print):
         self.persist = find_persistent(game_dir)
@@ -551,6 +602,7 @@ class SkinSwapper:
         self.meta = os.path.join(self.persist, 'meta')
         self.dat = os.path.join(self.persist, 'dat')
         self.log = log
+        self.state_dir = state_dir
         os.makedirs(state_dir, exist_ok=True)
         key = hashlib.md5(self.persist.lower().encode()).hexdigest()[:12]
         self.state_path = os.path.join(state_dir, f'state_{key}.json')
@@ -565,7 +617,98 @@ class SkinSwapper:
         self.card_style_keepvoice = []          # 卡牌风格里保留原版语音的卡（普通卡 ID），见 _rewrite_card_styles
         self.card_style_voice = True            # 总开关：风格的语音也一起换；关掉 = 所有风格都保留原版语音
         self.card_faces = []                    # 卡面互换：[[目标卡, 来源卡, 语音也换]]（普通卡 ID），见 _rewrite_card_faces
+        self.classic_pack = None                # 一代主战者数据包（classic.Pack），由界面后端设置
+        self.classic = []                       # 一代主战者：[[目标皮肤 ID, 一代主战者 ID]]，见 _classic_files
+        self.mirror_dir = MIRROR(self.persist, key) if MIRROR else None
         self.state = self._load_state()
+        self.adopted = 0
+        if self.mirror_dir:
+            try:
+                self.adopted = self._adopt_mirror()
+            except Exception as ex:
+                self.log(f'读取保留的备份失败：{ex}')
+
+    # ------------------------------------------------------------ 卸载重装也不丢的备份（手机版）
+    # 手机版的配置、备份都在 App 自己的目录里，卸载 App 会被系统删掉：新装的 App 不知道游戏文件被改过，
+    # 把改过的文件当原版读（皮肤列表出现重复的图），也没法还原。所以每份备份和状态再存一份到
+    # 游戏数据目录旁边（MIRROR 给出，经游戏文件的读写通道）：卸载工具不会删它，卸载游戏时跟着删。
+    # 备份文件按原文件的名字存，游戏索引里的名字就是原文件内容的 MD5（base32），所以不需要别的记录也能自证是原版。
+    def _mirror_put(self, h, data):
+        if self.mirror_dir:
+            try:
+                gamefs.FS.makedirs(self.mirror_dir)
+                gamefs.FS.write_atomic(f'{self.mirror_dir}/{h}', data)
+            except Exception as ex:
+                self.log(f'保留备份失败（{h}）：{ex}')
+
+    def _mirror_drop(self, h):
+        if self.mirror_dir:
+            try:
+                gamefs.FS.remove(f'{self.mirror_dir}/{h}')
+            except Exception:
+                pass
+
+    def _adopt_mirror(self):
+        """启动时：本地没有记录、但保留的备份还在的改动，接回来（本地补上备份和记录）。返回接回了几个文件。"""
+        names = gamefs.FS.listdir(self.mirror_dir)
+        if not names:
+            return 0
+        if not self.state.get('files') and MIRROR_STATE in names:
+            try:
+                st = json.loads(gamefs.FS.read(f'{self.mirror_dir}/{MIRROR_STATE}').decode('utf-8'))
+                if st.get('engine') == 'inplace':
+                    self.state = st
+            except Exception:
+                pass
+        files = self.state.setdefault('files', {})
+        by_h = None
+        n = 0
+        os.makedirs(self.backup_dir, exist_ok=True)
+        for h in names:
+            if not re.fullmatch(r'[A-Z2-7]{26}', h):
+                continue
+            mp, p, bp = f'{self.mirror_dir}/{h}', self._path(h), self._backup_path(h)
+            if h in files and os.path.exists(bp):
+                continue
+            try:
+                cur = gamefs.FS.read(p) if gamefs.FS.getsize(p) >= 0 else None
+            except OSError:
+                cur = None
+            if cur is None or content_name(cur) == h:
+                if h not in files:
+                    self._mirror_drop(h)              # 游戏文件已经是原版（游戏重新下载过）或没了：保留的备份没用了
+                continue
+            orig = gamefs.FS.read(mp)
+            if content_name(orig) != h:
+                continue                              # 备份本身不完整，不能用
+            with open(bp, 'wb') as fp:
+                fp.write(orig)
+            if h not in files:
+                if by_h is None:
+                    by_h = {r['h']: name for name, r in self._rows().items()}
+                files[h] = {'name': by_h.get(h, h), 'new': sha1(cur)}
+            n += 1
+        if n:
+            self._save_state()
+            self.log(f'找回了卸载前保留的 {n} 份原版备份：皮肤列表显示原版，「全部还原」也能把它们还原')
+        return n
+
+    def untracked_changes(self, rows=None):
+        """被改过、但工具既没有记录也没有备份的皮肤缩略图（多半是卸载了旧版工具）。返回 [(皮肤 ID, 资源名)]。
+        只查缩略图（每个皮肤一张，很快）：它们被改过，皮肤列表就会显示错的图。"""
+        rows = rows or self._rows()
+        tracked = set(self.state.get('files', {}))
+        out = []
+        for name, r in rows.items():
+            m = re.fullmatch(r'UI/LeaderSkinThumbnail/utx_base_leaderskin_thumbnail_(\d+)', name)
+            if not m or r['h'] in tracked or not self._file_ok(r):
+                continue
+            try:
+                if content_name(gamefs.FS.read(self._path(r['h']))) != r['h']:
+                    out.append((m.group(1), name))
+            except OSError:
+                pass
+        return out
 
     # ------------------------------------------------------------ state
     def _load_state(self):
@@ -584,6 +727,13 @@ class SkinSwapper:
         with open(tmp, 'w', encoding='utf-8') as fp:
             json.dump(self.state, fp, ensure_ascii=False, indent=1)
         os.replace(tmp, self.state_path)
+        if self.mirror_dir:
+            try:
+                gamefs.FS.makedirs(self.mirror_dir)
+                gamefs.FS.write_atomic(f'{self.mirror_dir}/{MIRROR_STATE}',
+                                       json.dumps(self.state, ensure_ascii=False).encode('utf-8'))
+            except Exception as ex:
+                self.log(f'保留状态失败：{ex}')
 
     # ------------------------------------------------------------ io（meta 只读）
     def _path(self, h):
@@ -591,7 +741,7 @@ class SkinSwapper:
 
     def _connect(self):
         from pathlib import Path
-        meta = gamefs.FS.local_path(self.meta, self.cache_dir)     # 手机版：拷一份到本地再打开
+        meta = self._meta_local()          # 手机版：拷一份到本地再打开；国际服：解出普通 SQLite 副本
         con = sqlite3.connect(Path(meta).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)
         con.row_factory = sqlite3.Row
         return con
@@ -824,6 +974,18 @@ class SkinSwapper:
                 'missing': sum(1 for x in items if x['status'] not in good),
                 'keep': [{'name': n, 'cat': categorize(n)} for n in keep]}
 
+    @staticmethod
+    def _img_fmt():
+        """预览图存什么格式：优先 WebP；手机版（Chaquopy）的 Pillow 没编进 WebP（存图报 KeyError('WEBP')，
+        2026-11-30 朋友手机上图片全不显示就是它），改存 PNG。"""
+        try:
+            from PIL import features
+            if features.check('webp'):
+                return 'webp', 'WEBP', {'quality': 88, 'method': 2}
+        except Exception:
+            pass
+        return 'png', 'PNG', {'compress_level': 3}
+
     def export_image(self, kind, sid, cache_dir):
         """把皮肤的某张图导出为 WebP（带缓存），返回文件路径或 None。"""
         srcs = IMAGE_KINDS.get(kind)
@@ -835,7 +997,8 @@ class SkinSwapper:
             if not row or not self._file_ok(row):
                 continue
             os.makedirs(cache_dir, exist_ok=True)
-            out = os.path.join(cache_dir, f'{kind}_{sid}_{row["h"][:10]}.webp')
+            ext, fmt, opts = self._img_fmt()
+            out = os.path.join(cache_dir, f'{kind}_{sid}_{row["h"][:10]}.{ext}')
             if os.path.exists(out):
                 return out
             try:
@@ -846,10 +1009,13 @@ class SkinSwapper:
                         if size:
                             img.thumbnail(size)
                         tmp = out + f'.{threading.get_ident()}.tmp'
-                        img.save(tmp, 'WEBP', quality=88, method=2)
+                        img.save(tmp, fmt, **opts)
                         os.replace(tmp, out)
                         return out
-            except Exception:
+            except Exception as ex:
+                # 记下原因（界面后端会写进日志一次；手机上图片全不显示时靠它排查）
+                import traceback
+                self.last_image_error = f'{kind}/{sid}（{tpl.format(id=sid)}）：{ex!r}\n{traceback.format_exc()}'
                 continue
         return None
 
@@ -881,8 +1047,13 @@ class SkinSwapper:
         return [(p, st) for _, p, st in sorted(out, reverse=True)]
 
     def _meta_local(self):
-        """当前 meta 的本地可读路径（电脑版就是游戏里那份；手机版是拷到本地的副本）。"""
-        return gamefs.FS.local_path(self.meta, self.cache_dir)
+        """当前 meta 的本地可读路径（电脑版就是游戏里那份；手机版是拷到本地的副本；
+        国际服的 meta 是加密的，换成解密后的普通 SQLite 副本——只读，游戏里的 meta 不动）。"""
+        p = gamefs.FS.local_path(self.meta, self.cache_dir)
+        try:
+            return intl.plain_meta(p, self.state_dir, self.cache_dir)
+        except intl.IntlError as ex:
+            raise RuntimeError(f'读不了国际服的资源索引：{ex}。')
 
     def backup_meta_if_healthy(self):
         try:
@@ -902,7 +1073,9 @@ class SkinSwapper:
         try:
             cur = self.meta_stats(self._meta_local())
         except Exception as ex:
-            return {'broken': True, 'needGb': 0, 'canRestore': bool(self._meta_backups()), 'error': str(ex)}
+            # 读不出来（游戏正在更新/占用、国际服解密失败等）不等于被重置：单独报，带上原因
+            # （旧版这里报成“被重置了，要重新下载约 0 GB”，用户看不出真正的问题）
+            return {'broken': False, 'unreadable': True, 'needGb': 0, 'canRestore': False, 'error': str(ex)}
         if cur['healthy']:
             return {'broken': False, 'needGb': cur['needGb'], 'canRestore': False}
         return {'broken': True, 'needGb': cur['needGb'], 'canRestore': bool(self._meta_backups())}
@@ -958,6 +1131,7 @@ class SkinSwapper:
                 skipped += 1
             if os.path.exists(bp):
                 os.remove(bp)
+            self._mirror_drop(h)
         if self.state.get('hotfix'):
             reverted += hotfix.revert(self.state['hotfix'])
         self.state = {'engine': 'inplace', 'files': {}, 'applied': []}
@@ -989,8 +1163,15 @@ class SkinSwapper:
         os.makedirs(self.backup_dir, exist_ok=True)
         report = []
         stats = {'changed': 0, 'skipped': 0, 'failed': 0, 'too_big': 0, 'labels': 0, 'no_target': 0, 'native': 0}
-        plan, results, total = self._compute(swaps, rows, stats, progress)
+        user_targets = {a for a, _, parts in swaps if parts != ('home',)}
+        donors = self._classic_donor_swaps(user_targets)
+        plan, results, total = self._compute(swaps + donors, rows, stats, progress)
 
+        # 借来的模型包（一代骨骼写在它上面）：{A: (底子 ID, 明文 或 None)}
+        donor_models = {}
+        for k, (a, b, nb, na) in enumerate(plan):
+            if (a, b, self.CLASSIC_DONOR_PARTS) in donors and na == f'Prefabs/LeaderSkin/class_{a}':
+                donor_models[a] = (b, results.get(k, (None,))[0])
         files = {}
         for k in sorted(results):
             a, b, nb, na = plan[k]
@@ -1002,13 +1183,17 @@ class SkinSwapper:
                 dst = rows[na]
                 files[dst['h']] = (na, xor_file(fitted, dst['e']))
         self._cache_prune()
+        classic_done = self._classic_files(rows, user_targets, files, stats, report, progress, total, donor_models)
+        for a, b, _ in donors:
+            report.append(f'一代主战者：{self._skin_label(a)} 是特殊皮肤，模型借用了普通皮肤 {self._skin_label(b)} 的底子，'
+                          f'进化和超进化改用通用效果')
 
         # 主数据：字幕/名字 + 让原皮肤按来源的豪华进化方式演出（BaseSkinId/SkinType），保持文件大小不变
         mrow = rows.get(MASTER_NAME)
         if mrow:
             mdata = self._read_orig(mrow)
             if mdata:
-                out, n_labels, n_evo = self._rewrite_master(mdata, swaps)
+                out, n_labels, n_evo = self._rewrite_master(mdata, swaps + donors, classic_done)
                 if n_labels or n_evo:
                     fitted = fit_size('master', out, mrow['l'])
                     if fitted is None:
@@ -1056,6 +1241,9 @@ class SkinSwapper:
                 p, bp = self._path(h), self._backup_path(h)
                 if not os.path.exists(bp):
                     gamefs.FS.copy_out(p, bp)
+                    if self.mirror_dir:
+                        with open(bp, 'rb') as fp:
+                            self._mirror_put(h, fp.read())
                 gamefs.FS.write_atomic(p, enc)
                 written[h] = {'name': name, 'new': sha1(enc)}
         finally:
@@ -1071,6 +1259,7 @@ class SkinSwapper:
                           'card_faces': self.faces_effective() if MASTER_NAME in
                           {v['name'] for v in written.values()} else [],
                           'hotfix': code_rec,
+                          'classic': [list(x) for x in classic_done],
                           'logic': APPLY_LOGIC, 'time': time.time()}
             self._save_state()
         stats['changed'] = sum(1 for v in written.values() if v['name'] != MASTER_NAME)
@@ -1388,11 +1577,190 @@ class SkinSwapper:
         except OSError:
             pass
 
-    def _rewrite_master(self, mdata, swaps):
+    # ------------------------------------------------------------ 初代（怀旧服）主战者
+    @staticmethod
+    def classic_plain(c):
+        """普通皮肤：没有豪华进化/专属边框，模型也没有自带的进化演出（时间轴、特效）。"""
+        return c['skinType'] in (0, 3) and not c['hasEvolve']
+
+    def classic_targets(self, rows=None):
+        """能放一代主战者的二代皮肤：模型已下载的全部皮肤。
+        特殊皮肤会先借一个普通皮肤的模型当底子，进化按普通皮肤的通用效果（见 _classic_donor_swaps）。"""
+        return [c['id'] for c in self.catalogue() if c['downloaded']]
+
+    # 借底子时换的部分：模型（去掉原模型自带的进化时间轴/特效）+ 进化演出（主数据改成普通类型）
+    CLASSIC_DONOR_PARTS = ('evolve', 'model')
+
+    def _classic_donor_swaps(self, skip_targets=()):
+        """一代主战者的目标是特殊皮肤（豪华进化、专属边框、模型自带进化演出）时，内部加一条换皮：
+        目标 ← 同职业编号最小的普通皮肤（只换模型和进化演出）。这样目标的模型包里不再有专属的进化时间轴和特效，
+        主数据里也变成普通类型，进化和超进化都是通用效果；一代骨骼再写进这个借来的模型包。返回 [(A, 底子, 部分)]。"""
+        pairs = self._classic_pairs(skip_targets)
+        if not pairs:
+            return []
+        cat = {c['id']: c for c in self.catalogue()}
+        plain = [c for c in cat.values() if self.classic_plain(c) and c['downloaded']]
+        out = []
+        for a, _ in pairs:
+            c = cat.get(a)
+            if not c or self.classic_plain(c):
+                continue
+            same = [p for p in plain if p['cls'] == c['cls']] or plain
+            if same:
+                d = min(same, key=lambda p: int(p['id']))
+                out.append((a, d['id'], self.CLASSIC_DONOR_PARTS))
+        return out
+
+    def _classic_pairs(self, skip_targets=()):
+        pk = self.classic_pack
+        if not pk:
+            return []
+        out, seen = [], set(skip_targets)
+        for a, cid in self.classic or []:
+            a, cid = str(a), str(cid)
+            if a in seen or cid not in pk.leaders:
+                continue
+            seen.add(a)
+            out.append((a, cid))
+        return out
+
+    def _classic_files(self, rows, skip_targets, files, stats, report, progress=None, total=1, donor_models=None):
+        """生成一代主战者要写进各目标皮肤的文件，放进 files（{哈希: (资源名, 加密后的内容)}）。返回实际做了的 [(A, 一代 ID)]。
+        donor_models：特殊皮肤借来的模型包 {A: (底子 ID, 明文)}，战斗模型写在它上面（见 _classic_donor_swaps）。"""
+        pk = self.classic_pack
+        donor_models = donor_models or {}
+        done = []
+        for a, cid in self._classic_pairs(skip_targets):
+            L = pk.leaders[cid]
+            head = (L.get('frame') or {}).get('head')
+            nm = classic.leader_name(L)
+            names = sorted(n for n in rows if is_skin_asset(n, a))
+            wrote = 0
+            for na in names:
+                dst = rows[na]
+                kind = None
+                if na == f'Prefabs/LeaderSkin/class_{a}':
+                    kind = 'class'
+                elif na == f'Prefabs/LeaderSkin/vs_{a}':
+                    kind = 'vs'
+                elif re.search(rf'/dx_btl_{a}\.pck$', na):
+                    kind = 'voice'
+                elif na.startswith(IMAGE_PREFIXES) and classic.image_for(na, L, pk):
+                    kind = 'image'
+                if not kind:
+                    continue
+                if not self._file_ok(dst):
+                    report.append(f'一代 {nm}：{short(na)} 没下载，跳过')
+                    stats['skipped'] = stats.get('skipped', 0) + 1
+                    continue
+                if progress:
+                    progress(total - 1, total, f'一代主战者 {nm} → {self._skin_label(a)}：{short(na)}')
+                donor, base = '', None
+                if kind == 'class' and a in donor_models:
+                    donor, base = donor_models[a]
+                    if base is None:
+                        report.append(f'一代 {nm}：借普通皮肤 {self._skin_label(donor)} 的模型失败，改用原模型（进化时可能还有原皮肤的专属演出）')
+                        donor = ''
+                key = hashlib.sha1('\0'.join([FIT_CACHE_VER, 'classic', classic.ALGO_VER, pk.ident, cid, a, na,
+                                              dst['h'], str(dst['l']), donor, sha1(base) if base else '']).encode()).hexdigest()
+                hit = self._cache_get(key)
+                if hit is None:
+                    notes = []
+                    try:
+                        data_a = base if base else self._read_orig(dst)
+                        if data_a is None:
+                            raise RuntimeError('读不到原文件')
+                        if kind in ('class', 'vs'):
+                            out = classic.rewrite_spine_bundle(data_a, kind, L, pk, head)
+                            fitted = self._fit_bundle(out, dst['l'], na, notes, None, 0, 1)
+                        elif kind == 'image':
+                            # 放不进原文件时逐级退让：先降分辨率（显示大小不变），再降颜色精度
+                            fitted = None
+                            mk = classic.image_for(na, L, pk)
+                            for sc, bits in ((1, 0), (0.9, 0), (0.8, 0), (0.7, 0), (0.6, 0), (0.5, 0),
+                                             (1, 6), (1, 5), (1, 4), (0.7, 4), (0.5, 3)):
+                                out = classic.paint_bundle(data_a, mk, bits, sc)
+                                if out is None:
+                                    break
+                                fitted = fit_size('bundle', out, dst['l'])
+                                if fitted is not None:
+                                    if sc < 1 or bits:
+                                        notes.append(f'{short(na)}：' + '、'.join(
+                                            ([f'分辨率降到 {round(sc * 100)}%（显示大小不变）'] if sc < 1 else [])
+                                            + ([f'颜色精度降到每通道 {bits} 位'] if bits else [])) + '，以放进原文件')
+                                    break
+                        else:
+                            # 必须放进原文件大小（游戏按索引里登记的大小读，变大的语音包整包无声）；放不下保留原语音
+                            out = classic.rewrite_voice_pck(data_a, a, L, pk, log=notes.append, limit=dst['l'])
+                            fitted = fit_size('pck', out, dst['l']) if out else None
+                        # 语音放不下时 rewrite_voice_pck 已写明原因（保留原语音），不再算“放不进原文件”
+                        hit = (fitted, notes, {'kept': 1} if kind == 'voice' and fitted is None else {})
+                    except Exception as ex:
+                        hit = (None, notes + [f'失败：{na}：{ex}'], {'failed': 1})
+                    self._cache_put(key, hit)
+                fitted, notes, add = hit
+                report.extend(f'一代 {nm}：{x}' for x in notes)
+                for k2, v in add.items():
+                    stats[k2] = stats.get(k2, 0) + v
+                if fitted is None:
+                    if not add:
+                        report.append(f'一代 {nm}：{short(na)} 放不进原文件，跳过')
+                        stats['too_big'] = stats.get('too_big', 0) + 1
+                    continue
+                files[dst['h']] = (na, xor_file(fitted, dst['e']))
+                wrote += 1
+            if wrote:
+                done.append((a, cid))
+                report.append(f'一代主战者：{nm} 已放进 {self._skin_label(a)}（{wrote} 个资源）')
+        return done
+
+    def _skin_label(self, sid):
+        try:
+            lsm = self._lsm()
+            r = lsm.get(str(sid))
+            return f'{r[2]}({sid})' if r else str(sid)
+        except Exception:
+            return str(sid)
+
+    # 二代台词标签 → 一代表情编号
+    CLASSIC_LABELS = {'hello': 1, 'thanks': 2, 'sorry': 3, 'good': 4, 'shock': 5, 'think': 6, 'excite': 8,
+                      'lose1': 15, 'lose2': 16, 'extra1': 17, 'extra2': 18, 'extra3': 19}
+
+    def _classic_labels(self, d, classic_done):
+        """名字（LSPT_N）和对战台词字幕（ET_*）换成一代的；一代没有文本的台词留空。返回改了几条。"""
+        pk = self.classic_pack
+        if not pk or not classic_done:
+            return 0
+        n = 0
+
+        def put(key, text):
+            nonlocal n
+            if key in d:
+                r = list(d[key])
+                if r[1] != text:
+                    r[1] = text
+                    d[key] = r
+                    n += 1
+        for a, cid in classic_done:
+            L = pk.leaders.get(str(cid))
+            if not L:
+                continue
+            nm = L.get('name') or {}
+            put(f'LSPT_N{a}', classic.leader_name(L))
+            put(f'LSPT_N{a}_ENG', nm.get('eng') or nm.get('jpn') or classic.leader_name(L))
+            put(f'LSPT_C{a}', '——')
+            txt = L.get('text') or {}
+            for lab, eid in self.CLASSIC_LABELS.items():
+                t = txt.get(str(eid)) or {}
+                put(f'ET_{lab}_{a}', t.get('chs') or t.get('cht') or t.get('jpn') or '')
+                put(f'ET_{lab}_{a}_ENG', t.get('eng') or t.get('jpn') or '')
+        return n
+
+    def _rewrite_master(self, mdata, swaps, classic_done=()):
         mm = MasterMemory(mdata)
         lab = mm.table('MasterTextLabel')
         d = {r[0]: r for r in lab}
-        n = 0
+        n = self._classic_labels(d, classic_done)
         for a, b, parts in swaps:
             want_sub, want_home = wants(parts, 'subtitle'), wants(parts, 'home')
             if not want_sub and not want_home:
@@ -1828,8 +2196,11 @@ class SkinSwapper:
                 r = by.get(cid)
                 if not r:
                     continue
-                if (r[2], r[5]) != (hp[2], 2):          # [2] CardResourceId [5] FoilType
-                    r[2], r[5] = hp[2], 2
+                # 只换卡面资源 [2]，FoilType [5] 保持原样：FoilType 也决定能不能合成（非 0 的要先拥有才能合成），
+                # 改成 2 会让没有这张卡的人合成不了。“是不是高级异画”改由 hotfix.py 的补丁经下面的映射判断
+                o = ocm.get(cid) or r
+                if (r[2], r[5]) != (hp[2], o[5]):
+                    r[2], r[5] = hp[2], o[5]
                     n += 1
                 if cid not in hpby:
                     nr = list(hpby[hp[0]])
