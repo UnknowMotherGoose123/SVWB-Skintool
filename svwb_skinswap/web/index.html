@@ -38,10 +38,19 @@
     <symbol id="i-orb" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="3.5"/></symbol>
     <symbol id="i-crown" viewBox="0 0 24 24"><path d="M4 18h16l1-10-5 4-4-7-4 7-5-4z"/></symbol>
     <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-card" viewBox="0 0 24 24"><rect x="5.5" y="3.5" width="13" height="17" rx="2"/><path d="M12 8.5l1.2 2.6 2.8.3-2.1 1.9.6 2.8-2.5-1.5-2.5 1.5.6-2.8-2.1-1.9 2.8-.3z"/></symbol>
+    <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.2 0 1.8-.8 1.8-1.7 0-1.2-1-1.5-1-2.6 0-1 .8-1.7 1.8-1.7h2.2a3.7 3.7 0 0 0 3.7-3.7C20.5 6.8 16.7 3.5 12 3.5z"/><circle cx="7.8" cy="11" r="1"/><circle cx="10" cy="7.3" r="1"/><circle cx="14.4" cy="7.3" r="1"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-6.5 8 6.5"/><path d="M6 9.5V19.5h12V9.5"/><path d="M10 19.5v-5h4v5"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4L18 18M6 18l1.6-1.6M16.4 7.6L18 6"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 4.5h11l3 3V19.5H5z"/><path d="M8 4.5v5h7v-5M8 19.5v-6h8v6"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.5 3.5 5.5 3.5 8.5s-1 6-3.5 8.5c-2.5-2.5-3.5-5.5-3.5-8.5s1-6 3.5-8.5z"/></symbol>
     <symbol id="i-game" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><path d="M8 10.5v3M6.5 12h3"/><circle cx="15.5" cy="11" r=".6"/><circle cx="17.5" cy="13" r=".6"/></symbol>
   </defs>
 </svg>
 
+<div class="bg-layer" id="bgLayer" hidden aria-hidden="true"></div>
 <div id="app" class="app">
   <!-- ================= 顶栏 ================= -->
   <header class="topbar">
@@ -54,14 +63,10 @@
       <span id="demoBadge" class="badge badge-demo" hidden>演示模式</span>
     </div>
 
-    <nav class="tabs" id="tabs" aria-label="功能">
-      <button class="tab on" type="button" data-tab="skin">主战者换皮</button>
-      <button class="tab" type="button" data-tab="art">卡面异画<i class="tab-dot" id="dotArt" hidden></i></button>
-      <button class="tab" type="button" data-tab="style">卡牌风格<i class="tab-dot" id="dotStyle" hidden></i></button>
-      <button class="tab" type="button" data-tab="face">卡面互换<i class="tab-dot" id="dotFace" hidden></i></button>
-      <button class="tab" type="button" data-tab="home">主页插画<i class="tab-dot" id="dotHome" hidden></i></button>
-      <button class="tab" type="button" data-tab="classic" hidden>一代主战者<i class="tab-dot" id="dotClassic" hidden></i></button>
-    </nav>
+    <div class="seg seg-server" id="serverSeg" role="group" aria-label="切换国服 / 国际服" hidden>
+      <button type="button" data-kind="cn" title="国服（网易 MuMu模拟器x影之诗高清版）">国服</button>
+      <button type="button" data-kind="intl" title="国际服（Steam / Epic 的 ShadowverseWB）">国际服</button>
+    </div>
 
     <button id="dirChip" class="dir-chip" type="button" title="更换游戏目录">
       <span class="dot" id="dirDot"></span>
@@ -71,24 +76,29 @@
     </button>
 
     <div class="top-actions">
-      <label class="switch switch-fps" id="fpsSwitch" hidden>
-        <input type="checkbox" id="fps120">
-        <span class="switch-track"><span class="switch-thumb"></span></span>
-        <span class="switch-label">120 帧</span>
-      </label>
-      <label class="switch" title="每次打开工具时，自动检查游戏更新是否覆盖了替换，并在需要时重新替换">
-        <input type="checkbox" id="autoRescan">
-        <span class="switch-track"><span class="switch-thumb"></span></span>
-        <span class="switch-label">启动时自动重新扫描</span>
-      </label>
+      <button class="btn btn-ghost" id="btnIntlKey" type="button" hidden title="国际服的资源索引 meta 是加密的，口令会随游戏更新变化；点这里让游戏自己启动一次，自动读出口令"><svg class="ico"><use href="#i-refresh"/></svg>国际服口令</button>
       <button class="btn btn-ghost" id="btnLaunch" type="button" hidden title="不经过 MuMu 模拟器，直接启动影之诗高清版"><svg class="ico"><use href="#i-game"/></svg>启动游戏</button>
       <button class="btn btn-ghost" id="btnCheck" type="button" title="游戏更新后，检查替换是否仍然有效"><svg class="ico"><use href="#i-refresh"/></svg>检查替换</button>
       <button class="btn btn-ghost" id="btnLog" type="button"><svg class="ico"><use href="#i-log"/></svg>日志<span class="count" id="logBadge" hidden>0</span></button>
       <button class="btn btn-ghost only-phone" id="btnHelp" type="button">使用说明</button>
       <button class="btn btn-ghost only-phone" id="btnDiag" type="button">诊断</button>
+      <button class="btn btn-ghost only-phone" id="btnSettings" type="button"><svg class="ico"><use href="#i-gear"/></svg>设置</button>
     </div>
   </header>
 
+  <div class="shell">
+  <aside class="side">
+    <nav class="tabs" id="tabs" aria-label="功能">
+      <button class="tab on" type="button" data-tab="skin"><svg class="ico"><use href="#i-crown"/></svg><span class="tab-label">主战者换皮</span></button>
+      <button class="tab" type="button" data-tab="art"><svg class="ico"><use href="#i-card"/></svg><span class="tab-label">卡面异画</span><i class="tab-dot" id="dotArt" hidden></i></button>
+      <button class="tab" type="button" data-tab="style"><svg class="ico"><use href="#i-palette"/></svg><span class="tab-label">卡牌风格</span><i class="tab-dot" id="dotStyle" hidden></i></button>
+      <button class="tab" type="button" data-tab="face"><svg class="ico"><use href="#i-swap"/></svg><span class="tab-label">卡面互换</span><i class="tab-dot" id="dotFace" hidden></i></button>
+      <button class="tab" type="button" data-tab="home"><svg class="ico"><use href="#i-home"/></svg><span class="tab-label">主页插画</span><i class="tab-dot" id="dotHome" hidden></i></button>
+      <button class="tab" type="button" data-tab="classic" hidden><svg class="ico"><use href="#i-c0"/></svg><span class="tab-label">一代主战者</span><i class="tab-dot" id="dotClassic" hidden></i></button>
+      <button class="tab tab-settings" type="button" data-tab="settings"><svg class="ico"><use href="#i-gear"/></svg><span class="tab-label">设置</span></button>
+    </nav>
+  </aside>
+  <div class="content">
   <!-- 手机竖屏：顶部固定显示当前替换方案和「应用」按钮（电脑上不显示） -->
   <div class="mbar" id="mbar">
     <div class="mbar-text">
@@ -149,6 +159,81 @@
     </section>
 
     <!-- ---------- 右：替换舞台 ---------- -->
+    <!-- ---------- 设置 ---------- -->
+    <section class="pane pane-settings" id="pane-settings" hidden aria-label="设置">
+      <div class="settings-scroll">
+        <h2 class="settings-title">设置</h2>
+
+        <div class="set-card">
+          <h3><svg class="ico"><use href="#i-palette"/></svg>外观</h3>
+          <div class="set-row">
+            <div class="set-text"><b>主题</b><small>夜间是原来的深色界面；日间是白色界面</small></div>
+            <div class="seg" id="themeSeg" role="group" aria-label="主题">
+              <button type="button" data-theme="dark"><svg class="ico"><use href="#i-moon"/></svg>夜间</button>
+              <button type="button" data-theme="light"><svg class="ico"><use href="#i-sun"/></svg>日间</button>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-text"><b>主题颜色</b><small>选项卡、按钮、开关和「想显示的皮肤」那一侧用这个颜色</small></div>
+            <div class="swatches" id="accentSwatches">
+              <label class="swatch swatch-custom" title="自定义颜色"><input type="color" id="accentCustom" value="#8f7dff"><span>自定义</span></label>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-text"><b>背景图片</b><small id="bgNote">选一张自己的图片作为整个窗口的背景（JPG / PNG / WebP / GIF，30 MB 以内）</small></div>
+            <div class="bg-acts">
+              <button class="btn btn-sm btn-ghost" id="bgPick" type="button">选择图片…</button>
+              <button class="btn btn-sm btn-danger-ghost" id="bgClear" type="button" hidden>移除</button>
+              <input type="file" id="bgFile" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden>
+            </div>
+          </div>
+          <div class="set-row" id="bgAlphaRow">
+            <div class="set-text"><b>背景透明度</b><small>数值越大，背景图片越淡；越小越清楚</small></div>
+            <div class="bg-alpha">
+              <input type="range" id="bgAlpha" min="0" max="95" step="1" value="60">
+              <span id="bgAlphaVal">60%</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="set-card" id="setGame">
+          <h3><svg class="ico"><use href="#i-game"/></svg>游戏</h3>
+          <div class="set-row" id="fpsRow">
+            <div class="set-text"><b>120 帧</b><small id="fpsNote">开启后游戏设置里的「帧率」选项变成 120 / 60（原版是 60 / 30）。游戏提示有版本更新时，请先关闭本开关，更新完成后再开启。</small></div>
+              <label class="switch switch-fps" id="fpsSwitch" hidden>
+        <input type="checkbox" id="fps120">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span class="switch-label">120 帧</span>
+      </label>
+          </div>
+          <div class="set-row">
+            <div class="set-text"><b>启动时自动重新扫描</b><small>每次打开工具时，自动检查游戏更新是否覆盖了替换，需要时重新替换</small></div>
+              <label class="switch" title="每次打开工具时，自动检查游戏更新是否覆盖了替换，并在需要时重新替换">
+        <input type="checkbox" id="autoRescan">
+        <span class="switch-track"><span class="switch-thumb"></span></span>
+        <span class="switch-label">启动时自动重新扫描</span>
+      </label>
+          </div>
+        </div>
+
+        <div class="set-card set-profiles">
+          <h3><svg class="ico"><use href="#i-save"/></svg>配置方案</h3>
+          <p class="set-desc">把现在的替换方案（主战者换皮、卡面异画、卡牌风格、卡面互换、主页插画）和设置（120 帧、自动重新扫描、主题）存成一份配置，以后一键切回。
+            载入配置只改方案，点「一键替换」后才写进游戏。</p>
+          <div class="prof-new">
+            <input id="profName" type="text" maxlength="40" placeholder="给这份配置起个名字，比如「国服常用」" autocomplete="off" spellcheck="false">
+            <button class="btn btn-violet" id="profSave" type="button"><svg class="ico"><use href="#i-save"/></svg>保存当前配置</button>
+          </div>
+          <div class="prof-list" id="profList"></div>
+          <div class="prof-io">
+            <button class="btn btn-ghost btn-sm" id="profImport" type="button">从文件导入配置…</button>
+            <input type="file" id="profFile" accept=".json,.svconfig,application/json" hidden>
+            <span class="prof-hint">导出的配置文件可以发给别人，或者换电脑时导入。</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <aside class="stage" aria-label="替换设置">
       <div class="stage-scroll">
         <!-- 手机：第 3 页（确认页）的标题栏，电脑上不显示 -->
@@ -242,6 +327,8 @@
       </div>
     </aside>
   </main>
+  </div><!-- /content -->
+  </div><!-- /shell -->
 
   <!-- ================= 日志抽屉 ================= -->
   <section class="logdrawer" id="logDrawer" hidden aria-label="日志">
@@ -283,6 +370,20 @@
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="confirmNo" type="button">取消</button>
         <button class="btn btn-danger" id="confirmYes" type="button">确定还原</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 国际服口令 ================= -->
+  <div class="overlay" id="intlOverlay" hidden>
+    <div class="dialog dialog-confirm" role="alertdialog" aria-modal="true" aria-labelledby="intlTitle">
+      <div class="confirm-icon"><svg class="ico"><use href="#i-refresh"/></svg></div>
+      <h2 id="intlTitle">自动获取国际服口令？</h2>
+      <p class="dialog-sub">国际服的资源索引 meta 是加密的，口令会随游戏更新变化。工具会让游戏自己启动一次（通常半分钟内，第一次启动游戏可能更久），
+        在游戏读 meta 的瞬间读出口令，拿到后立刻脱离并关掉游戏。只读取口令，不改游戏的任何文件。</p>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="intlNo" type="button">取消</button>
+        <button class="btn btn-gold" id="intlYes" type="button">开始获取</button>
       </div>
     </div>
   </div>
@@ -453,11 +554,11 @@
       <ol class="help-list">
         <li><b>准备</b>：游戏要登录过、资源下载完。工具靠 Shizuku 读写游戏文件，手机重启后要先打开 Shizuku 重新启动它。</li>
         <li><b>换皮肤</b>（「主战者换皮」）：① 点选你拥有的皮肤（游戏里装备的那个）→ ② 点选想显示成的皮肤 → ③ 在确认页看这一组会替换哪些部分，点「加入替换方案」。点「再选一组」可以继续加。</li>
-        <li><b>其它功能</b>：卡面异画、卡牌风格、卡面互换、主页插画在顶部选项卡里设置，改动会自动保存。</li>
+        <li><b>其它功能</b>：卡面异画、卡牌风格、卡面互换、主页插画在各自的选项卡里设置，改动会自动保存。120 帧、自动重新扫描、主题、背景图片和配置方案在「设置」里。</li>
         <li><b>应用</b>：先<b>完全退出游戏</b>（在最近任务里把游戏划掉），再点顶部的「应用」，等进度走完再打开游戏。</li>
         <li><b>还原</b>：点顶部的「替换方案」进确认页，最下面有「全部还原」，所有改过的文件都会原样恢复。</li>
         <li><b>游戏更新后</b>：更新可能把替换覆盖掉，打开工具点「检查替换」，需要的话再点「应用」。</li>
-        <li><b>120 帧</b>：打开开关后重新打开游戏，在游戏设置里把帧率选成 120（屏幕要支持 120Hz）。</li>
+        <li><b>120 帧</b>：在「设置」里打开「120 帧」开关后重新打开游戏，在游戏设置里把帧率选成 120（屏幕要支持 120Hz）。</li>
       </ol>
       <p class="help-note">只改你手机上的显示，对手看到的仍是你实际拥有的皮肤。第一次用建议先换一组主页插画试试。非官方工具，使用风险自负。</p>
       <div class="dialog-actions"><button class="btn btn-gold" id="helpClose" type="button">知道了</button></div>

@@ -20,14 +20,15 @@ import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import fps, updates
+from . import fps, fps_intl, updates
 from . import classic
 from . import gamefs
+from . import hotfix
 from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, norm_faces, norm_styles, swap_list, swap_record, PART_KEYS
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗工具箱'
-VERSION = '2.3.4'
+VERSION = '2.3.5'
 # 一代主战者（怀旧服）功能：语音还没修好，2026-11-30 用户要求先隐藏入口（界面里的选项卡和主页那一栏也隐藏了）
 CLASSIC_ENABLED = False
 PREFERRED_PORT = 47321
@@ -124,6 +125,9 @@ class Backend:
         self.httpd = None           # main() 里设置；自动更新重启前要先关掉它让出端口
         self.port = None
         self.fps = None            # 120 帧补丁状态（读游戏文件，只在需要时刷新）
+        self.found_dirs = None     # 电脑上找到的 {'cn': 国服目录, 'intl': 国际服目录}（后台扫一次）
+        if not demo and os.name == 'nt':
+            threading.Thread(target=self._found_dirs, daemon=True).start()
         # 免模拟器启动：MuMu 合作版的启动器（launcher.exe）路径，找不到为 None（手机版也是 None）
         try:
             self.launcher = find_launcher(self.cfg.get('launcher_path')) if os.name == 'nt' and not demo else None
@@ -217,7 +221,9 @@ class Backend:
                     exited = bool(self.running) and not name
                     self.running = name
                     if name:
-                        self.log(f'检测到游戏正在运行（{name}），替换/还原前请先退出游戏', 'warn')
+                        busy = bool(self.task) and self.task.get('kind') == 'intlkey'
+                        if not busy:            # 取口令时游戏是我们自己启动的，不用提示退出
+                            self.log(f'检测到游戏正在运行（{name}），替换/还原前请先退出游戏', 'warn')
                     elif self.sw:
                         self.log('游戏已退出', 'info')
             if exited:
@@ -288,6 +294,8 @@ class Backend:
                          'error': self.game_error, 'running': self.running,
                          'launcher': bool(self.launcher)},
                 'options': {'autoRescan': bool(self.cfg.get('auto_rescan', True))},
+                'ui': dict(self.cfg.get('ui') or {}, bg=self._bg_ver()),
+                'server': self.server_info(),
                 'plan': [self._plan_item(x) for x in swap_list(plan)],
                 'applied': [self._plan_item(x) for x in swap_list(applied)],
                 'parts': PART_KEYS,
@@ -323,6 +331,7 @@ class Backend:
                 'appUpdate': dict(self.app_update or {}, checking=self.app_update_checking, current=VERSION,
                                   canInstall=self.can_install()[0], installWhy=self.can_install()[1]),
                 'fps': dict(self.fps, want=self.cfg.get('fps120')) if self.fps else None,
+                'intl': self.intl_info(),
                 'whatsNew': dict(self.whats_new) if self.whats_new else None,
             }
 
@@ -380,6 +389,23 @@ class Backend:
         if self.task:
             raise ApiError('正在执行：' + self.task['label'] + '，完成后再更换目录', 409)
         sw = SkinSwapper(path, self.data_dir, log=lambda m: self.log(m))
+        self._sync_sw(sw)
+        with self.lock:
+            self.sw = sw
+            self.game_error = None
+            self.health = None
+            self.cfg['game_dir'] = path
+            kind = game_kind(path)
+            if kind:
+                self.cfg.setdefault('game_dirs', {})[kind] = path
+            self._save_cfg()
+        if not quiet:
+            self.log(f'已载入游戏目录：{path}', 'ok')
+        self._start_catalogue(auto_check)
+        return self.state()
+
+    def _sync_sw(self, sw):
+        """把配置里的卡面类设置同步给替换引擎。"""
         sw.card_art = [int(c) for c in self.cfg.get('card_art') or []]
         sw.card_style = norm_styles(self.cfg.get('card_style'))
         sw.card_quiet = [int(c) for c in self.cfg.get('card_quiet') or []]
@@ -387,16 +413,227 @@ class Backend:
         sw.card_style_voice = self.cfg.get('card_style_voice', True) is not False
         sw.card_faces = norm_faces(self.cfg.get('card_faces'))
         self._sync_classic(sw)
+
+    # ------------------------------------------------------------ 自选背景图片
+    BG_MAX = 30 * 1024 * 1024
+    BG_TYPES = ((b'\xff\xd8\xff', 'jpg', 'image/jpeg'), (b'\x89PNG', 'png', 'image/png'),
+                (b'GIF8', 'gif', 'image/gif'), (b'BM', 'bmp', 'image/bmp'))
+
+    def bg_file(self):
+        """当前的背景图片：(路径, 类型) 或 (None, None)。"""
+        for ext, ctype in (('jpg', 'image/jpeg'), ('png', 'image/png'), ('webp', 'image/webp'),
+                           ('gif', 'image/gif'), ('bmp', 'image/bmp')):
+            f = os.path.join(self.data_dir, f'ui_bg.{ext}')
+            if os.path.isfile(f):
+                return f, ctype
+        return None, None
+
+    def _bg_ver(self):
+        f, _ = self.bg_file()
+        return int(os.path.getmtime(f)) if f else 0
+
+    def set_background(self, body):
+        import base64
+        for ext in ('jpg', 'png', 'webp', 'gif', 'bmp'):
+            old = os.path.join(self.data_dir, f'ui_bg.{ext}')
+            if body.get('clear') and os.path.isfile(old):
+                os.remove(old)
+        if body.get('clear'):
+            self.log('已移除背景图片', 'info')
+            return self.state()
+        data = str(body.get('data') or '')
+        if ',' in data[:100]:
+            data = data.split(',', 1)[1]           # data:image/xxx;base64,....
+        try:
+            raw = base64.b64decode(data, validate=False)
+        except Exception:
+            raise ApiError('图片数据不对，请重新选择')
+        if not raw:
+            raise ApiError('没有收到图片')
+        if len(raw) > self.BG_MAX:
+            raise ApiError('图片太大了（超过 30 MB），请换一张小一点的')
+        ext = next((e for magic, e, _ in self.BG_TYPES if raw.startswith(magic)), None)
+        if not ext and raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+            ext = 'webp'
+        if not ext:
+            raise ApiError('只支持 JPG、PNG、WebP、GIF、BMP 格式的图片')
+        os.makedirs(self.data_dir, exist_ok=True)
+        for e in ('jpg', 'png', 'webp', 'gif', 'bmp'):
+            old = os.path.join(self.data_dir, f'ui_bg.{e}')
+            if os.path.isfile(old):
+                os.remove(old)
+        dst = os.path.join(self.data_dir, f'ui_bg.{ext}')
+        with open(dst + '.tmp', 'wb') as fp:
+            fp.write(raw)
+        os.replace(dst + '.tmp', dst)
         with self.lock:
-            self.sw = sw
-            self.game_error = None
-            self.health = None
-            self.cfg['game_dir'] = path
+            ui = dict(self.cfg.get('ui') or {})
+            ui.setdefault('bgAlpha', 60)
+            self.cfg['ui'] = ui
             self._save_cfg()
-        if not quiet:
-            self.log(f'已载入游戏目录：{path}', 'ok')
-        self._start_catalogue(auto_check)
+        self.log(f'已设置背景图片（{len(raw) // 1024} KB）', 'ok')
         return self.state()
+
+    # ------------------------------------------------------------ 国服 / 国际服切换
+    def _found_dirs(self):
+        """电脑上装的国服、国际服目录（扫一次磁盘，结果缓存）。"""
+        if self.found_dirs is None:
+            found = {}
+            try:
+                for d in detect_game_dirs():
+                    k = game_kind(d)
+                    if k and k not in found:
+                        found[k] = d
+            except Exception as ex:
+                self.log(f'查找游戏目录出错：{ex}', 'debug')
+            self.found_dirs = found
+        return self.found_dirs
+
+    def server_info(self):
+        if self.demo or os.name != 'nt':
+            return {'show': False}
+        known = dict(self.found_dirs or {})
+        for k, d in (self.cfg.get('game_dirs') or {}).items():
+            if d and os.path.isdir(d):
+                known[k] = d
+        cur = self.cfg.get('game_dir') or ''
+        return {'show': True, 'kind': game_kind(cur) if cur and self.sw else None,
+                'dirs': {k: known.get(k) for k in ('cn', 'intl')}, 'scanning': self.found_dirs is None}
+
+    def switch_server(self, kind):
+        if kind not in ('cn', 'intl'):
+            raise ApiError('只能切换到国服或国际服')
+        if self.task:
+            raise ApiError('正在执行：' + self.task['label'] + '，完成后再切换', 409)
+        name = '国服' if kind == 'cn' else '国际服'
+        cur = os.path.normcase(os.path.normpath(self.cfg.get('game_dir') or '.'))
+        for d in ((self.cfg.get('game_dirs') or {}).get(kind), self._found_dirs().get(kind)):
+            if d and os.path.isdir(d) and find_persistent(d) and game_kind(d) == kind:
+                if os.path.normcase(os.path.normpath(d)) == cur and self.sw:
+                    return self.state()
+                self.log(f'切换到{name}：{d}', 'info')
+                return self.set_game_dir(d, auto_check=False)
+        raise ApiError(f'这台电脑上没找到{name}的安装目录。可以点「更换」手动选择{name}的游戏目录，之后就能一键切换了')
+
+    # ------------------------------------------------------------ 配置方案（保存/载入替换方案和设置）
+    PROFILE_KEYS = ('swaps', 'home_swaps', 'card_art', 'card_quiet', 'card_style', 'card_style_keepvoice',
+                    'card_style_voice', 'card_faces', 'classic', 'fps120', 'auto_rescan', 'ui')
+
+    def _profiles_path(self):
+        return os.path.join(self.data_dir, 'profiles.json')
+
+    def _load_profiles(self):
+        try:
+            with open(self._profiles_path(), encoding='utf-8') as fp:
+                data = json.load(fp)
+            return [p for p in data if isinstance(p, dict) and p.get('name') and isinstance(p.get('data'), dict)]
+        except Exception:
+            return []
+
+    def _save_profiles(self, items):
+        os.makedirs(self.data_dir, exist_ok=True)
+        tmp = self._profiles_path() + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as fp:
+            json.dump(items, fp, ensure_ascii=False, indent=1)
+        os.replace(tmp, self._profiles_path())
+
+    def _profile_data(self):
+        with self.lock:
+            return {k: json.loads(json.dumps(self.cfg[k])) for k in self.PROFILE_KEYS if k in self.cfg}
+
+    @staticmethod
+    def _profile_summary(d):
+        parts = []
+        n = len(d.get('swaps') or [])
+        if n:
+            parts.append(f'换皮 {n} 组')
+        for key, label in (('card_art', '异画'), ('card_style', '风格'), ('card_faces', '卡面互换'), ('home_swaps', '主页插画')):
+            m = len(d.get(key) or [])
+            if m:
+                parts.append(f'{label} {m}')
+        if d.get('fps120'):
+            parts.append('120 帧')
+        if (d.get('ui') or {}).get('theme') == 'light':
+            parts.append('日间')
+        return ' · '.join(parts) or '空方案'
+
+    def profiles(self):
+        cur = self._profile_data()
+        same = lambda d, k: json.dumps(d.get(k), sort_keys=True) == json.dumps(cur.get(k), sort_keys=True)
+        return {'profiles': [{'name': p['name'], 'time': p.get('time', ''), 'summary': self._profile_summary(p['data']),
+                              'current': all(same(p['data'], k) for k in self.PROFILE_KEYS if k != 'ui')}
+                             for p in self._load_profiles()]}
+
+    def profile_action(self, body):
+        act = body.get('action')
+        name = str(body.get('name') or '').strip()[:40]
+        items = self._load_profiles()
+        idx = next((i for i, p in enumerate(items) if p['name'] == name), None)
+        if act == 'save':
+            if not name:
+                raise ApiError('请先给这份配置起个名字')
+            rec = {'name': name, 'time': time.strftime('%Y-%m-%d %H:%M'), 'data': self._profile_data()}
+            if idx is None:
+                items.append(rec)
+            else:
+                items[idx] = rec
+            self._save_profiles(items)
+            self.log(f'已保存配置「{name}」：{self._profile_summary(rec["data"])}', 'ok')
+        elif act == 'delete':
+            if idx is None:
+                raise ApiError('没有这份配置')
+            items.pop(idx)
+            self._save_profiles(items)
+            self.log(f'已删除配置「{name}」', 'info')
+        elif act == 'export':
+            if idx is None:
+                raise ApiError('没有这份配置')
+            return {'file': {'app': APP_ID, 'kind': 'profile', 'version': VERSION, **items[idx]}}
+        elif act == 'import':
+            f = body.get('file') or {}
+            data = f.get('data') if isinstance(f, dict) else None
+            if not isinstance(data, dict) or f.get('kind') != 'profile':
+                raise ApiError('这不是本工具导出的配置文件')
+            data = {k: data[k] for k in self.PROFILE_KEYS if k in data}
+            base = str(f.get('name') or '导入的配置').strip()[:36] or '导入的配置'
+            nm, k = base, 2
+            while any(p['name'] == nm for p in items):
+                nm, k = f'{base}（{k}）', k + 1
+            items.append({'name': nm, 'time': time.strftime('%Y-%m-%d %H:%M'), 'data': data})
+            self._save_profiles(items)
+            self.log(f'已导入配置「{nm}」：{self._profile_summary(data)}', 'ok')
+        elif act == 'load':
+            if idx is None:
+                raise ApiError('没有这份配置')
+            if self.task:
+                raise ApiError('正在执行：' + self.task['label'] + '，完成后再载入', 409)
+            data = items[idx]['data']
+            want_fps = data.get('fps120')
+            with self.lock:
+                for k in self.PROFILE_KEYS:
+                    if k == 'fps120':
+                        continue
+                    if k in data:
+                        self.cfg[k] = json.loads(json.dumps(data[k]))
+                    elif k != 'ui':
+                        self.cfg.pop(k, None)
+                self.cfg['swaps'] = [swap_record(*x) for x in swap_list(self.cfg.get('swaps', []))]
+                self._save_cfg()
+                if self.sw:
+                    self._sync_sw(self.sw)
+            self.log(f'已载入配置「{name}」：{self._profile_summary(data)}。点「一键替换」写进游戏', 'ok')
+            if want_fps is not None and bool(want_fps) != bool(self.cfg.get('fps120')) and self.sw and not self.demo:
+                if self.running or game_running():
+                    self.log('配置里的 120 帧设置和现在不同；游戏正在运行，退出游戏后到「设置」里切换', 'warn')
+                else:
+                    try:
+                        self._fps_switch(bool(want_fps))
+                    except ApiError as ex:
+                        self.log(str(ex), 'warn')
+            self._kick_precompute(self._engine_swaps())
+        else:
+            raise ApiError('不支持的操作')
+        return {**self.profiles(), 'state': self.state()}
 
     def _start_catalogue(self, auto_check):
         sw = self.sw
@@ -436,6 +673,16 @@ class Backend:
                 with self.lock:
                     self.loading = False
             self.refresh_meta()
+            if sw is self.sw and not self.demo and not self.running:
+                # v2.3.4：先打卡面异画补丁、后开 120 帧，再还原/改方案时，判断高级异画的函数入口会被弄坏，
+                # 游戏一打开牌组或手牌就卡死。打开工具时查一遍，坏了直接修（只把入口指回原版函数）
+                try:
+                    if not game_running():
+                        for p in hotfix.repair(sw.data_dir):
+                            self.log(f'已修复游戏代码（{p}）：判断高级异画的函数入口损坏，'
+                                     '这会导致游戏打开牌组或手牌时卡死', 'ok')
+                except Exception as ex:
+                    self.log(f'检查游戏代码时出错：{ex}', 'debug')
             if sw is self.sw and (self._engine_swaps() or self._applied_all()) \
                     and not (self.meta_info and self.meta_info.get('broken')):
                 self.auto_check(allow_apply=auto_check and self.cfg.get('auto_rescan', True))
@@ -880,6 +1127,20 @@ class Backend:
         with self.lock:
             if 'autoRescan' in opts:
                 self.cfg['auto_rescan'] = bool(opts['autoRescan'])
+            ui = opts.get('ui')
+            if isinstance(ui, dict):
+                cur = dict(self.cfg.get('ui') or {})
+                if ui.get('theme') in ('dark', 'light'):
+                    cur['theme'] = ui['theme']
+                acc = str(ui.get('accent') or '')
+                if re.fullmatch(r'#[0-9a-fA-F]{6}', acc):
+                    cur['accent'] = acc.lower()
+                if 'bgAlpha' in ui:
+                    try:
+                        cur['bgAlpha'] = max(0, min(95, int(ui['bgAlpha'])))
+                    except (TypeError, ValueError):
+                        pass
+                self.cfg['ui'] = cur
             self._save_cfg()
         return self.state()
 
@@ -1073,17 +1334,36 @@ class Backend:
         return summary, {'changed': total, 'labels': 0, 'skipped': 0, 'failed': 0}
 
     # ------------------------------------------------------------ 120 帧
+    def _intl_game(self):
+        """现在选中的是不是国际服：国际服的 meta 是 SQLite3MC 加密的，国服/手机版是明文 SQLite。"""
+        sw = self.sw
+        meta = getattr(sw, 'meta', None) if sw else None
+        if not meta or not os.path.isfile(meta):
+            return False
+        try:
+            from . import intl
+            return intl.is_encrypted(meta)
+        except Exception:
+            return False
+
     def refresh_fps(self):
         """重新读热更新代码的帧率状态（几份副本 × 2 个文件，零点几秒；载入目录、切换、游戏退出时调用）。"""
         g = self.cfg.get('game_dir') or ''
         info = None
+        intl_game = self._intl_game()
         if g and not self.demo:
             try:
-                st = fps.status(g)
+                if intl_game:
+                    # 国际服没有 Hotfix 程序集，帧率函数编译在 GameAssembly.dll 里，走原生补丁
+                    st = fps_intl.status(g)
+                else:
+                    st = fps.status(g)
                 info = {'state': st['state'], 'version': st['version'], 'error': st['error'],
-                        'canOn': st['can_on'], 'canOff': st['can_off']}
+                        'canOn': st['can_on'], 'canOff': st['can_off'], 'intl': intl_game,
+                        'phone': bool(st.get('phone')), 'needCap': bool(st.get('need_cap'))}
             except Exception as ex:
-                info = {'state': 'unknown', 'version': '', 'error': str(ex), 'canOn': False, 'canOff': False}
+                info = {'state': 'unknown', 'version': '', 'error': str(ex), 'canOn': False, 'canOff': False,
+                        'intl': intl_game}
             info['hz'] = fps.refresh_rate()
         with self.lock:
             self.fps = info
@@ -1100,13 +1380,26 @@ class Backend:
         except Exception as ex:
             self.log(f'读取帧率状态失败：{ex}', 'debug')
             return
+        if info and self.cfg.get('fps120') and info['state'] == '120' and info.get('needCap') and allow \
+                and not self.task and not self.running and not fps.game_running(self.cfg.get('game_dir')):
+            # 手机版：旧版工具开的 120 帧没有限制分辨率，补上（降低发热，帧率不变）
+            try:
+                lines = []
+                fps.enable_120(self.cfg.get('game_dir'), log=lines.append)
+                for x in lines:
+                    self.log(x, 'debug')
+                self.log('120 帧降发热：已把最高渲染分辨率限制在 894（游戏设置里「相机分辨率」100% 档原来是手机原生分辨率），帧率仍是 120', 'ok')
+            except Exception as ex:
+                self.log(f'120 帧降发热没能打上：{ex}', 'warn')
+            self.refresh_fps()
+            return
         if not info or not self.cfg.get('fps120') or info['state'] == '120':
             return
         if not info['canOn']:
             self.log(f'120 帧补丁被游戏更新覆盖了，但这一版游戏代码认不出来，暂时开不了（{info["error"] or "格式变了"}）', 'warn')
             return
         if not allow or not self.cfg.get('auto_rescan', True):
-            self.log('游戏更新覆盖了 120 帧补丁，打开顶栏的「120 帧」开关即可重新开启', 'warn')
+            self.log('游戏更新覆盖了 120 帧补丁，到「设置」里打开「120 帧」开关即可重新开启', 'warn')
             return
         if self.running or fps.game_running(self.cfg.get('game_dir')):
             self.log('游戏更新覆盖了 120 帧补丁，退出游戏后会自动重新开启', 'warn')
@@ -1160,8 +1453,10 @@ class Backend:
             # 占住任务位，免得和“一键替换”（卡面异画也改 View.bytes）同时写文件
             self.task = {'kind': 'fps', 'label': label, 'done': 0, 'total': 0, 'text': '', 'started': time.time()}
         lines = []
+        intl_game = self._intl_game()
         try:
-            (fps.enable_120 if on else fps.restore_60)(self.cfg.get('game_dir'), log=lines.append)
+            mod = fps_intl if intl_game else fps
+            (mod.enable_120 if on else mod.restore_60)(self.cfg.get('game_dir'), log=lines.append)
         except Exception as ex:
             for x in lines:
                 self.log(x, 'debug')
@@ -1178,11 +1473,78 @@ class Backend:
             self.cfg['fps120'] = on
             self._save_cfg()
         if on:
-            self.log(('游戏更新覆盖了 120 帧补丁，已自动重新开启' if auto else '已开启 120 帧')
-                     + '。重新打开游戏，在游戏设置里把「帧率」选成 120 即可', 'ok')
+            if intl_game:
+                self.log(('帧率补丁被游戏更新覆盖了，已自动重新开启' if auto else '已开启 120 帧')
+                         + '。重新打开游戏，游戏设置里选「60」那一档实际就是 120 帧（国际服的档位文字改不了，界面上仍显示 60 / 30）', 'ok')
+            else:
+                self.log(('游戏更新覆盖了 120 帧补丁，已自动重新开启' if auto else '已开启 120 帧')
+                         + '。重新打开游戏，在游戏设置里把「帧率」选成 120 即可', 'ok')
+            if not intl_game and fps.is_android(self.cfg.get('game_dir')):
+                self.log('为了降低发热，最高渲染分辨率限制在 894（游戏设置里「相机分辨率」100% 档原来是手机原生分辨率），帧率仍是 120', 'info')
             self.log('注意：游戏提示有版本更新时，请先关闭「120 帧」开关，更新完成后再开启', 'warn')
         else:
             self.log('已恢复原版 60 帧，重新打开游戏生效（游戏设置里的帧率回到 60 / 30 两档）', 'ok')
+
+    # ------------------------------------------------------------ 国际服口令（动态解密）
+    def intl_info(self):
+        """国际服 meta 的口令状态（国服/手机版返回 encrypted=False，界面上不显示这一块）。"""
+        from . import intl
+        info = {'encrypted': False, 'keyFile': False, 'builtin': True, 'canAuto': False}
+        sw = self.sw
+        if not sw or self.demo:
+            return info
+        meta = getattr(sw, 'meta', None)
+        if not meta or not os.path.isfile(meta):
+            return info
+        try:
+            info['encrypted'] = intl.is_encrypted(meta)
+        except Exception:
+            return info
+        if not info['encrypted']:
+            return info
+        try:
+            info['keyFile'] = os.path.isfile(os.path.join(self.data_dir, intl.KEY_FILE))
+            info['builtin'] = intl.read_key(self.data_dir) == intl.BUILTIN_KEY
+            info['canAuto'] = bool(intl.libnative_path(meta)) and os.name == 'nt'
+        except Exception:
+            info['canAuto'] = False
+        return info
+
+    def capture_intl_key(self):
+        """国际服口令过期/失效：让游戏自己启动一次，从 libnative!sqlite3_key_v2 读出 44 字节口令。
+
+        做法见 metakey 模块：只在启动瞬间下一次性断点，读到口令后恢复断点、立刻脱离调试并关掉游戏。"""
+        if self.demo:
+            raise ApiError('演示模式不能自动获取口令')
+        if os.name != 'nt':
+            raise ApiError('自动获取口令只支持 Windows 电脑版')
+        self._require_game()
+        from . import intl
+        meta = getattr(self.sw, 'meta', None)
+        if not meta or not intl.is_encrypted(meta):
+            raise ApiError('当前用的不是加密的国际服 meta，不需要获取口令')
+        if not intl.libnative_path(meta):
+            raise ApiError('找不到游戏自带的 libnative.dll（应在 …_Data\\Plugins\\x86_64 下）')
+        if self.task:
+            raise ApiError('正在执行：' + self.task['label'] + '，请稍候', 409)
+        if self.running or game_running():
+            raise ApiError('游戏正在运行，请先完全退出游戏再自动获取口令', 409)
+        dat = os.path.join(os.path.dirname(meta), 'dat')
+        if not os.path.isdir(dat):
+            raise ApiError('找不到国际服的缓存目录：' + dat)
+        sw = self.sw
+
+        def fn():
+            self.log('自动获取国际服口令：会启动游戏一次（通常半分钟内），拿到口令后自动关掉游戏', 'warn')
+            key = intl.capture_key(dat, self.data_dir, timeout=90.0, restart=False,
+                                   log=lambda m: self.log(m, 'info'))
+            self.refresh_meta()
+            self.log('国际服口令已更新，现在可以正常读取资源索引了', 'ok')
+            if sw is self.sw:
+                self._start_catalogue(auto_check=False)     # 用新口令重新读一遍皮肤列表
+            return '已获取国际服口令（%d 字节）' % len(key), {}
+
+        return self._start_task('intlkey', '获取国际服口令', fn)
 
     # ------------------------------------------------------------ 工具新版本
     def check_app_update(self, auto=False):
@@ -1365,6 +1727,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(b.logs_after(int((qs.get('after') or ['0'])[0] or 0)))
                 if path == '/api/preview':
                     return self._json(b.preview((qs.get('target') or [''])[0], (qs.get('source') or [''])[0]))
+                if path == '/api/profiles':
+                    return self._json(b.profiles())
                 if path == '/api/detect':
                     return self._json({'dirs': b.detect()})
                 if path == '/api/classic':
@@ -1376,6 +1740,12 @@ class Handler(BaseHTTPRequestHandler):
                 if data is None:
                     return self._send(404, b'', 'image/webp')
                 return self._send(200, data, 'image/webp', {'Cache-Control': 'max-age=86400'})
+            if path == '/bg':
+                f, ctype = b.bg_file()
+                if not f:
+                    return self._send(404, b'', 'text/plain')
+                with open(f, 'rb') as fp:
+                    return self._send(200, fp.read(), ctype, {'Cache-Control': 'no-cache'})
             m = re.fullmatch(r'/img/([a-z]+)/(\d{1,10})(?:\.webp)?', path)
             if m:
                 return self._image(m.group(1), m.group(2))
@@ -1438,10 +1808,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.set_plan(body.get('plan')))
             if path == '/api/fps':
                 return self._json(b.set_fps(bool(body.get('on'))))
+            if path == '/api/intl_key':
+                return self._json(b.capture_intl_key())
             if path == '/api/launch':
                 return self._json(b.launch_game())
             if path == '/api/options':
                 return self._json(b.set_options(body))
+            if path == '/api/bg':
+                return self._json(b.set_background(body))
+            if path == '/api/server':
+                return self._json(b.switch_server(body.get('kind')))
+            if path == '/api/profiles':
+                return self._json(b.profile_action(body))
             if path == '/api/classic/import':
                 return self._json(b.import_classic(body.get('path')))
             if path == '/api/classic/plan':
@@ -1494,6 +1872,27 @@ class Server(ThreadingHTTPServer):
 
 
 # ======================================================================= window
+def game_kind(path):
+    """游戏目录是国服（网易 MuMu模拟器x影之诗高清版）还是国际服（Steam/Epic 的 ShadowverseWB）；认不出返回 None。"""
+    import glob as _glob
+    try:
+        base = os.path.abspath(path)
+        datas = [os.path.basename(x).lower() for x in _glob.glob(os.path.join(base, '*_Data'))]
+        if base.lower().endswith('_data'):
+            datas.append(os.path.basename(base).lower())
+        if any(x.startswith('shadowversewb') for x in datas) or os.path.isfile(os.path.join(base, 'ShadowverseWB.exe')):
+            return 'intl'
+        if any('mumu' in x or '影之诗' in x for x in datas):
+            return 'cn'
+        per = find_persistent(path)
+        if per:
+            from . import intl
+            return 'intl' if intl.is_encrypted(os.path.join(per, 'meta')) else 'cn'
+    except Exception:
+        pass
+    return None
+
+
 def find_browser():
     cands = []
     for env in ('ProgramFiles(x86)', 'ProgramFiles', 'LOCALAPPDATA'):
@@ -1742,14 +2141,16 @@ def selftest(args):
             mout, _, n_card = sw._rewrite_master(sw._read_orig(mrow), [])
             sw.card_art = []
             cm = {r[0]: r for r in MasterMemory(mout).table('CardMaster')}
-            from . import hotfix
+            patch = sw._code_patch()
+            sts = patch.status(sw.data_dir)
             mp = {r[0]: r[1] for r in MasterMemory(mout).table('StarterCardIdMapper')}
             lines.append(f'cardart={len(cards)} first={cards[0]["id"]} foil={cm[cards[0]["id"]][5]} '
                          f'map={mp.get(cards[0]["id"])} fits={fit_size("master", mout, mrow["l"]) is not None} '
-                         f'code={[s["state"] for s in hotfix.status(sw.data_dir)]}')
+                         f'code={[s["state"] for s in sts]} homecode={[s["home"] for s in sts]}')
         try:
-            st = fps.status(game)
-            lines.append(f'fps={st["state"]} ver={st["version"]} copies={[c["state"] for c in st["copies"]]}')
+            st = (fps_intl if sw.is_intl() else fps).status(game)
+            copies = [c['state'] for c in st.get('copies') or []]
+            lines.append(f'fps={st["state"]} ver={st["version"]} copies={copies}')
         except Exception as ex:
             lines.append(f'fps=error {ex}')
         # 视频重编码：游戏里找一个 USM，解码几帧再编码成 VP9

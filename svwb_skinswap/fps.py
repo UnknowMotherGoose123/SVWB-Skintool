@@ -10,6 +10,13 @@
   - 两个设置菜单的文字 "60" -> "120"、"30" -> "60"。View 里原本没有 "120" 这个字符串，
     所以把整块元数据复制到最后一个节末尾，在 #US 堆最后追加 "120"，再让 CLI 头指向新位置。
 恢复原版：优先用备份；没有备份时把上面的改动反着改回去。
+
+手机版降发热（2026-11-30，有人反馈开 120 帧后手机很快发烫）：网易的画质管理器
+NetEase.GameMain.QualitySettingManager.SetScreenResolution 按游戏设置里的「相机分辨率」设渲染分辨率：
+50% → 596、70% → 715、80% → 894、100% → IsActiveUltraResolution() ? 0（手机原生分辨率）: 894。
+IsActiveUltraResolution 写死返回 true，所以 100% 档在 2K 屏旗舰机上是按原生分辨率画，再乘 120 帧，GPU 负担翻好几倍。
+手机版开 120 帧时把它改成返回 false（1 个字节 17 2A → 16 2A）：100% 档封顶 894（和 80% 档一样），
+帧率仍是全程 120。关掉 120 帧时一起改回。电脑版不改（电脑版不走这套手机分辨率逻辑）。
 """
 import ctypes
 import hashlib
@@ -34,6 +41,10 @@ GETNUM_ORIG = bytes.fromhex('02173303' '1f1e2a' '1f3c2a')     # index==1 ? 30 : 
 GETNUM_NEW = bytes.fromhex('02173303' '1f3c2a' '1f782a')      # index==1 ? 60 : 120
 
 MENUS = ('OtherMenuSettingQuality', 'OtherMenuSettingSound')
+
+ULTRA = ('NetEase.GameMain', 'QualitySettingManager', 'IsActiveUltraResolution')
+ULTRA_NATIVE = bytes.fromhex('172a')      # 原版：return true（100% 档用手机原生分辨率）
+ULTRA_CAPPED = bytes.fromhex('162a')      # 改后：return false（100% 档封顶 894）
 
 
 class PatchError(Exception):
@@ -387,6 +398,32 @@ def to_60(name, plain):
 
 
 
+def ultra_state(plain):
+    """手机分辨率上限：'native'（原版，100% 档用原生分辨率）/ 'capped'（已封顶）/ None（认不出）。"""
+    try:
+        img = Image(plain)
+        o, n = img.method_code(*ULTRA)
+    except PatchError:
+        return None
+    code = bytes(img.raw[o:o + n])
+    return 'native' if code == ULTRA_NATIVE else 'capped' if code == ULTRA_CAPPED else None
+
+
+def set_ultra(plain, capped):
+    """把 IsActiveUltraResolution 改成封顶 / 原版；认不出就原样返回。"""
+    st = ultra_state(plain)
+    if st is None or st == ('capped' if capped else 'native'):
+        return bytes(plain)
+    img = Image(plain)
+    o, n = img.method_code(*ULTRA)
+    img.raw[o:o + n] = ULTRA_CAPPED if capped else ULTRA_NATIVE
+    return bytes(img.raw)
+
+
+def _is_phone_copy(c):
+    return 'apk_version' in c
+
+
 # ------------------------------------------------------------------ 游戏目录与热更新副本
 ANDROID_REL = os.path.join('Hotfix', 'Android', 'Release')
 
@@ -598,6 +635,12 @@ def status(game_dir):
     copies = hotfix_copies(game_dir)
     for c in copies:
         c['state'], c['files'], c['error'] = _copy_state(c)
+    for c in copies:
+        if _is_phone_copy(c):
+            try:
+                c['ultra'] = ultra_state(bytes(xor_head(_read(os.path.join(c['path'], 'Application.bytes')))))
+            except Exception:
+                c['ultra'] = None
     act = next(c for c in copies if c['active'])
     # 手机版：热更新版本不比安装包新时，游戏加载的是安装包里自带的原版代码，这里的补丁不生效
     state = '60' if act.get('shadowed') and act['state'] != 'unknown' else act['state']
@@ -607,6 +650,9 @@ def status(game_dir):
         'can_on': act['state'] != 'unknown' and (bool(act.get('shadowed'))
                                                  or any(c['state'] in ('60', 'mixed') for c in copies)),
         'can_off': any(c['state'] in ('120', 'mixed') for c in copies) or _android_bump_record(copies) is not None,
+        'phone': any(_is_phone_copy(c) for c in copies),
+        # 手机版开着 120 帧、但分辨率上限还没封顶（旧版工具开的）：自动补上
+        'need_cap': any(_is_phone_copy(c) and c['state'] == '120' and c.get('ultra') == 'native' for c in copies),
     }
 
 
@@ -685,14 +731,28 @@ def enable_120(game_dir, log=print):
                     raise
                 log(f'[{_label(c)}] {n}：认不出来，跳过（游戏没在用这份）')
                 continue
+            cap = n == 'Application' and _is_phone_copy(c)
             if st == '120':
+                if cap and ultra_state(plain) == 'native':
+                    # 已经是 120 帧，只差手机分辨率上限（旧版工具开的）
+                    plan.append((c, n, path, enc, bytes(xor_head(set_ultra(plain, True))), 'cap'))
                 continue
             new_plain = to_120(n, plain)
+            if cap:
+                new_plain = set_ultra(new_plain, True)
             if state_of(n, new_plain) != '120':
                 raise PatchError(f'{n}：补丁结果校验没通过，没有改动任何文件')
-            plan.append((c, n, path, enc, bytes(xor_head(new_plain))))
+            plan.append((c, n, path, enc, bytes(xor_head(new_plain)), 'full'))
     os.makedirs(DATA_DIR, exist_ok=True)
-    for c, n, path, enc, new_enc in plan:          # 全部算好、校验通过之后才写
+    for c, n, path, enc, new_enc, kind in plan:          # 全部算好、校验通过之后才写
+        if kind == 'cap':
+            _write(path, new_enc)
+            info = man.get(path)
+            if info and info.get('new_sha1') == sha1(enc):
+                info['new_sha1'] = sha1(new_enc)          # 备份仍是开 120 帧之前的原版，还原时照样用
+                _save_manifest(man)
+            log(f'[{_label(c)}] {n}：手机分辨率上限改成 894（降低发热，帧率不变）')
+            continue
         bak = os.path.join(DATA_DIR, f'{n}.{sha1(enc)[:12]}.bytes')
         if not os.path.exists(bak):
             gamefs.FS.copy_out(path, bak)
@@ -700,8 +760,10 @@ def enable_120(game_dir, log=print):
         man[path] = {'orig_sha1': sha1(enc), 'new_sha1': sha1(new_enc), 'backup': bak,
                      'time': time.strftime('%Y-%m-%d %H:%M:%S')}
         _save_manifest(man)
-        log(f'[{_label(c)}] {n}：已改成 120 帧')
-    bumped = any(_android_bump(c, log) for c in copies)
+        log(f'[{_label(c)}] {n}：已改成 120 帧' + ('（手机分辨率上限 894，降低发热）'
+                                                 if n == 'Application' and _is_phone_copy(c) else ''))
+    only_cap = bool(plan) and all(x[5] == 'cap' for x in plan)     # 只补手机分辨率上限：帧率补丁和版本号都已经是好的
+    bumped = False if only_cap else any(_android_bump(c, log) for c in copies)
     if not plan and not bumped:
         log('所有副本都已经是 120 帧')
     return len(plan) + bumped
@@ -721,7 +783,12 @@ def restore_60(game_dir, log=print):
             except PatchError:
                 log(f'[{_label(c)}] {n}：认不出来，跳过')
                 continue
+            phone_app = n == 'Application' and _is_phone_copy(c)
             if st == '60':
+                if phone_app and ultra_state(plain) == 'capped':
+                    _write(path, bytes(xor_head(set_ultra(plain, False))))
+                    log(f'[{_label(c)}] {n}：手机分辨率上限改回原版')
+                    changed += 1
                 continue
             info = man.get(path) or (man.get(n) if c['kind'] == 'base' else None) or {}
             bak = info.get('backup')
@@ -731,6 +798,8 @@ def restore_60(game_dir, log=print):
                 log(f'[{_label(c)}] {n}：已用备份还原成原版')
             else:
                 new_plain = to_60(n, plain)
+                if phone_app:
+                    new_plain = set_ultra(new_plain, False)
                 if state_of(n, new_plain) != '60':
                     raise PatchError(f'{n}：还原结果校验没通过')
                 _write(path, bytes(xor_head(new_plain)))

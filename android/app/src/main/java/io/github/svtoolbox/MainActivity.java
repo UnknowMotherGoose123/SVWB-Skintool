@@ -199,10 +199,49 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+        // 网页里的 <input type=file>（设置页：背景图片、导入配置）：WebView 默认不弹选择框，要自己接系统的选文件
+        web.setWebChromeClient(new android.webkit.WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView view, android.webkit.ValueCallback<Uri[]> cb,
+                                             FileChooserParams params) {
+                if (fileCallback != null) fileCallback.onReceiveValue(null);
+                fileCallback = cb;
+                boolean image = false;
+                for (String t : params.getAcceptTypes()) {
+                    if (t != null && t.startsWith("image/")) image = true;
+                }
+                Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.setType(image ? "image/*" : "*/*");
+                try {
+                    startActivityForResult(Intent.createChooser(i, image ? "选择背景图片" : "选择文件"), REQ_FILE);
+                } catch (Exception e) {
+                    fileCallback = null;
+                    cb.onReceiveValue(null);
+                    return false;
+                }
+                return true;
+            }
+        });
         web.addJavascriptInterface(new Bridge(), "SvApp");   // 网页只加载本机 127.0.0.1 的界面
         setContentView(web);
         web.loadUrl(home);
         starting = false;
+    }
+
+    private static final int REQ_FILE = 4711;
+    private android.webkit.ValueCallback<Uri[]> fileCallback;
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_FILE) {
+            if (fileCallback != null) {
+                fileCallback.onReceiveValue(android.webkit.WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+                fileCallback = null;
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
     }
 
     /** 给网页用的小接口：诊断报告的「复制」「分享」。 */

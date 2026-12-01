@@ -124,7 +124,10 @@ function onState(st) {
   const auto = $('#autoRescan');
   if (document.activeElement !== auto) auto.checked = !!st.options.autoRescan;
   renderFps(st);
+  renderIntl(st);
   renderWhatsNew(st);
+  renderServer(st);
+  if (JSON.stringify(st.ui || {}) !== S.uiSig && !S.uiBusy) { S.uiSig = JSON.stringify(st.ui || {}); applyUI(st.ui || {}); }
 
   if (st.skins.ver !== S.skinsVer && !st.skins.loading) loadSkins(st.skins.ver);
   if (st.skins.loading && !S.skins.length) renderSkeleton();
@@ -147,7 +150,7 @@ function onState(st) {
     else if (st.result.seq !== S.resultSeq) {
       S.resultSeq = st.result.seq;
       const r = st.result;
-      const nm = { revert: '还原', restore: '恢复', apply: '替换', update: '更新' }[r.kind] || '操作';
+      const nm = { revert: '还原', restore: '恢复', apply: '替换', update: '更新', intlkey: '获取口令' }[r.kind] || '操作';
       if (r.ok && r.kind === 'update' && r.restart) showRestarting(r.version);
       else if (r.ok) toast('ok', `${nm}完成`, r.summary + (r.kind === 'apply' ? '。启动游戏即可看到效果。' : ''), 7000);
       else toast('err', `${nm}失败`, r.summary, 9000);
@@ -738,6 +741,12 @@ function renderTask(task) {
 function renderFps(st) {
   const f = st.fps, box = $('#fpsSwitch'), inp = $('#fps120');
   box.hidden = !f;                 // 演示模式 / 还没选游戏目录
+  $('#fpsRow').hidden = !f;
+  if (f && f.phone) {
+    $('#fpsNote').textContent = '开启后游戏设置里的「帧率」选项变成 120 / 60（原版是 60 / 30）。为了降低发热，最高渲染分辨率会限制在 894'
+      + '（游戏设置里「相机分辨率」100% 档原来是手机原生分辨率），帧率仍是 120；还是发烫的话，可以在游戏设置里把画质调低一档。'
+      + '游戏提示有版本更新时，请先关闭本开关，更新完成后再开启。';
+  }
   if (!f || S.fpsBusy) return;
   const on = f.state === '120';
   inp.checked = on;
@@ -745,9 +754,18 @@ function renderFps(st) {
   inp.disabled = running || !!st.task || !(on ? f.canOff : f.canOn);
   box.classList.toggle('is-disabled', inp.disabled);
   const tip = [];
-  if (f.state === 'unknown') tip.push(`这一版游戏代码认不出来，暂时开不了 120 帧（${f.error || '游戏可能更新了'}）`);
-  else if (on) tip.push('已开启 120 帧：在游戏设置里把「帧率」选成 120 即可', '游戏提示有版本更新时，请先关闭本开关，更新完成后再开启。', '关掉开关恢复原版 60 帧');
-  else tip.push('开启后游戏设置里的「帧率」选项变成 120 / 60（原版是 60 / 30）');
+  const intl = !!f.intl;
+  if (f.state === 'unknown') tip.push(intl
+    ? `这一版国际服的 GameAssembly.dll 认不出来，暂时开不了 120 帧（${f.error || '游戏可能更新了'}）`
+    : `这一版游戏代码认不出来，暂时开不了 120 帧（${f.error || '游戏可能更新了'}）`);
+  else if (on) tip.push(intl
+    ? '已开启 120 帧：游戏设置里选「60」那一档实际跑 120 帧（国际服的档位文字改不了，界面仍显示 60 / 30）'
+    : '已开启 120 帧：在游戏设置里把「帧率」选成 120 即可',
+    '游戏提示有版本更新时，请先关闭本开关，更新完成后再开启。', '关掉开关恢复原版 60 帧');
+  else tip.push(intl
+    ? '开启后：游戏设置里选「60」那一档实际跑 120 帧（国际服的档位文字改不了，界面仍显示 60 / 30）'
+    : '开启后游戏设置里的「帧率」选项变成 120 / 60（原版是 60 / 30）');
+  if (f.phone && f.state !== 'unknown') tip.push('手机上开启时，为了降低发热，最高渲染分辨率限制在 894（游戏设置里「相机分辨率」100% 档原来是手机原生分辨率），帧率仍是 120');
   if (f.want && !on && f.state !== 'unknown') tip.push('游戏更新把 120 帧补丁覆盖了，打开开关即可重新开启');
   if (running) tip.push('游戏正在运行，退出游戏后才能切换');
   if (f.hz && f.hz < 120) tip.push(`注意：显示器现在是 ${f.hz}Hz，要 120Hz 以上才看得出区别`);
@@ -775,6 +793,36 @@ async function onFpsToggle(e) {
       + ' 注意：游戏提示有版本更新时，请先关闭本开关，更新完成后再开启。', 12000);
     else toast('ok', '已恢复原版 60 帧', '重新打开游戏生效，帧率选项回到 60 / 30。', 5000);
   } else if (S.state) renderFps(S.state);
+}
+
+/* ------------------------------------------------------------------ 国际服口令 */
+function renderIntl(st) {
+  const it = st.intl || {};
+  const btn = $('#btnIntlKey');
+  btn.hidden = !(it.encrypted && it.canAuto);        // 只有加密的国际服 meta 才显示
+  if (btn.hidden) return;
+  const running = !!(st.game && st.game.running);
+  btn.disabled = running || !!st.task;
+  const tip = [];
+  if (!it.keyFile) tip.push('现在用的是内置口令，游戏更新后可能失效；失效时点这里自动获取一次');
+  else tip.push('已经用自动获取的口令了；游戏更新后口令变了就再点一次');
+  tip.push('会启动游戏一次（约 20 秒）读出口令，读完自动关掉游戏；只读口令，不改游戏文件。');
+  if (running) tip.push('游戏正在运行：请先完全退出游戏');
+  else if (st.task) tip.push(`正在${st.task.label}，完成后再试`);
+  btn.title = tip.join('\n');
+}
+
+function openIntl() {
+  const st = S.state;
+  if (st && st.game && st.game.running) { toast('warn', '游戏正在运行', '自动获取口令需要先完全退出游戏。', 5000); return; }
+  if (st && st.task) { toast('warn', '正在忙', `正在${st.task.label}，完成后再试。`, 4000); return; }
+  $('#intlOverlay').hidden = false;
+  $('#intlNo').focus();
+}
+function closeIntl() { $('#intlOverlay').hidden = true; }
+async function doIntlKey() {
+  closeIntl();
+  try { onState(await api('/api/intl_key', {})); } catch (e) { fail(e); }
 }
 
 async function doApply() {
@@ -922,14 +970,23 @@ function mountPanes() {
     ov.remove();
   }
 }
+/* 手机版 App（安卓 WebView 注入了 SvApp 接口）：菜单和电脑版一样，窄屏时左侧菜单自动变成顶部横排 */
+const IN_APP = !!window.SvApp;
+function phoneLayout() {
+  if (IN_APP) document.documentElement.classList.add('in-app');
+}
+
 function setTab(t) {
   // 一代主战者暂时隐藏（语音还没修好），上次停在那个选项卡的也回到主战者换皮
-  if (!['skin', 'art', 'style', 'face', 'home'].includes(t)) t = 'skin';
+  if (!['skin', 'art', 'style', 'face', 'home', 'settings'].includes(t) ) t = 'skin';
   S.tab = t;
   $('#app').dataset.tab = t;
   document.querySelectorAll('#tabs .tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
   $('.browser').hidden = t !== 'skin';
   for (const k of Object.keys(TAB_PANES)) $(`#pane-${k}`).hidden = t !== k;
+  $('#pane-settings').hidden = t !== 'settings';
+  $('#btnSettings').classList.toggle('on', t === 'settings');
+  if (t === 'settings') { renderSwatches(); loadProfiles(); }
   S.paneInit = !!(S.state && S.state.game.ok);
   if (S.paneInit) {
     if (t === 'art') openCards();
@@ -939,6 +996,218 @@ function setTab(t) {
     else if (t === 'classic') openClassic();
   }
   try { localStorage.setItem('svwb.tab', t); } catch (e) { /* 忽略 */ }
+}
+
+/* ------------------------------------------------------------------ 外观：主题、主题色 */
+const ACCENTS = [
+  ['#8f7dff', '紫（默认）'], ['#5b8cff', '蓝'], ['#2fb3c8', '青'], ['#3dbb78', '绿'],
+  ['#e86aa8', '粉'], ['#ef5a5a', '红'], ['#f08c3a', '橙'], ['#9aa0b4', '灰'],
+];
+const DEFAULT_ACCENT = '#8f7dff';
+function hexRgb(h) { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; }
+function mixHex(h, to, k) {
+  const a = hexRgb(h), b = hexRgb(to);
+  return '#' + a.map((v, i) => Math.round(v + (b[i] - v) * k).toString(16).padStart(2, '0')).join('');
+}
+function applyUI(ui) {
+  const theme = ui.theme === 'light' ? 'light' : 'dark';
+  const acc = /^#[0-9a-f]{6}$/i.test(ui.accent || '') ? ui.accent.toLowerCase() : DEFAULT_ACCENT;
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  const st = root.style;
+  ['--violet', '--violet-hi', '--violet-lo', '--acc-rgb', '--acc-text'].forEach((k) => st.removeProperty(k));
+  if (acc !== DEFAULT_ACCENT) {
+    st.setProperty('--violet', acc);
+    st.setProperty('--violet-hi', mixHex(acc, '#ffffff', 0.45));
+    st.setProperty('--violet-lo', mixHex(acc, '#000000', 0.22));
+    st.setProperty('--acc-rgb', hexRgb(acc).join(', '));
+    if (theme === 'light') st.setProperty('--acc-text', mixHex(acc, '#000000', 0.32));
+  }
+  const alpha = Number.isFinite(+ui.bgAlpha) ? Math.max(0, Math.min(95, +ui.bgAlpha)) : 60;
+  const layer = $('#bgLayer');
+  if (ui.bg) {
+    const url = `/bg?v=${ui.bg}`;
+    if (layer.dataset.url !== url) { layer.dataset.url = url; layer.style.backgroundImage = `url("${url}")`; }
+    layer.style.opacity = String(1 - alpha / 100);
+    layer.hidden = false;
+  } else {
+    layer.hidden = true;
+    layer.dataset.url = '';
+    layer.style.backgroundImage = '';
+  }
+  S.ui = { theme, accent: acc, bg: ui.bg || 0, bgAlpha: alpha };
+  try { localStorage.setItem('svwb.ui', JSON.stringify(S.ui)); } catch (e) { /* 忽略 */ }
+  if (!$('#pane-settings').hidden) renderSwatches();
+}
+function renderSwatches() {
+  const ui = S.ui || { theme: 'dark', accent: DEFAULT_ACCENT };
+  document.querySelectorAll('#themeSeg button').forEach((b) => b.classList.toggle('on', b.dataset.theme === ui.theme));
+  const box = $('#accentSwatches');
+  box.querySelectorAll('.swatch:not(.swatch-custom)').forEach((x) => x.remove());
+  const custom = box.querySelector('.swatch-custom');
+  let known = false;
+  for (const [hex, name] of ACCENTS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'swatch' + (hex === ui.accent ? ' on' : '');
+    b.style.setProperty('--sw', hex);
+    b.title = name;
+    b.dataset.accent = hex;
+    if (hex === ui.accent) known = true;
+    box.insertBefore(b, custom);
+  }
+  custom.classList.toggle('on', !known);
+  $('#accentCustom').value = ui.accent;
+  const hasBg = !!ui.bg;
+  $('#bgClear').hidden = !hasBg;
+  $('#bgPick').textContent = hasBg ? '换一张…' : '选择图片…';
+  $('#bgAlphaRow').classList.toggle('is-off', !hasBg);
+  if (document.activeElement !== $('#bgAlpha')) $('#bgAlpha').value = ui.bgAlpha;
+  $('#bgAlphaVal').textContent = `${ui.bgAlpha}%`;
+}
+async function saveUI(patch) {
+  const ui = Object.assign({}, S.ui || {}, patch);
+  S.uiBusy = true;
+  applyUI(ui);
+  try { const st = await api('/api/options', { ui }); S.uiSig = JSON.stringify(st.ui || {}); onState(st); } catch (e) { fail(e); }
+  S.uiBusy = false;
+}
+(function earlyUI() {          // 启动时先用上次的主题，免得白/黑闪一下
+  try { const ui = JSON.parse(localStorage.getItem('svwb.ui') || 'null'); if (ui) applyUI(ui); } catch (e) { /* 忽略 */ }
+})();
+
+async function onBgFile(e) {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (f.size > 30 * 1024 * 1024) { toast('warn', '图片太大了', '请换一张 30 MB 以内的图片。'); return; }
+  const data = await new Promise((ok, bad) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result);
+    r.onerror = () => bad(new Error('读不了这张图片'));
+    r.readAsDataURL(f);
+  }).catch((err) => { fail(err); return null; });
+  if (!data) return;
+  try {
+    const st = await api('/api/bg', { data });
+    S.uiSig = ''; onState(st);
+    toast('ok', '已设置背景图片', '可以在下面调背景透明度。');
+  } catch (err) { fail(err); }
+}
+async function onBgClear() {
+  try { const st = await api('/api/bg', { clear: true }); S.uiSig = ''; onState(st); } catch (err) { fail(err); }
+}
+
+/* ------------------------------------------------------------------ 国服 / 国际服 */
+function renderServer(st) {
+  const sv = st.server || {};
+  const seg = $('#serverSeg');
+  seg.hidden = !sv.show;
+  if (!sv.show) return;
+  const busy = !!st.task || !!st.skins.loading || S.serverBusy;
+  seg.querySelectorAll('button').forEach((b) => {
+    const k = b.dataset.kind;
+    b.classList.toggle('on', sv.kind === k);
+    b.disabled = busy;
+    const dir = sv.dirs && sv.dirs[k];
+    const nm = k === 'cn' ? '国服（网易 MuMu模拟器x影之诗高清版）' : '国际服（Steam / Epic）';
+    b.title = sv.kind === k ? `现在用的是${nm}\n${dir || ''}`
+      : dir ? `切换到${nm}\n${dir}` : `切换到${nm}\n还没找到它的安装目录，点了会提示怎么选择`;
+  });
+}
+async function switchServer(kind) {
+  const st = S.state;
+  if (!st || (st.server && st.server.kind === kind)) return;
+  if (st.task) { toast('warn', '正在忙', `正在${st.task.label}，完成后再切换。`, 4000); return; }
+  S.serverBusy = true;
+  renderServer(st);
+  try {
+    onState(await api('/api/server', { kind }));
+    toast('ok', `已切换到${kind === 'cn' ? '国服' : '国际服'}`, '替换方案保持不变；点「一键替换」写进这个游戏。', 5000);
+  } catch (e) { fail(e); }
+  S.serverBusy = false;
+  if (S.state) renderServer(S.state);
+}
+
+/* ------------------------------------------------------------------ 配置方案 */
+async function loadProfiles() {
+  try { renderProfiles((await api('/api/profiles')).profiles); } catch (e) { fail(e); }
+}
+function renderProfiles(list) {
+  S.profiles = list || [];
+  const box = $('#profList');
+  if (!S.profiles.length) {
+    box.innerHTML = '<div class="prof-empty">还没有保存过配置。在上面填个名字，点「保存当前配置」。</div>';
+    return;
+  }
+  box.innerHTML = S.profiles.map((p) => `
+    <div class="prof-item${p.current ? ' cur' : ''}" data-name="${esc(p.name)}">
+      <div class="prof-main">
+        <div class="prof-name">${esc(p.name)}${p.current ? '<span class="badge">当前</span>' : ''}</div>
+        <div class="prof-sum" title="${esc(p.summary)}">${esc(p.time)} · ${esc(p.summary)}</div>
+      </div>
+      <div class="prof-acts">
+        <button class="btn btn-sm btn-violet" type="button" data-act="load"${p.current ? ' disabled' : ''}>载入</button>
+        <button class="btn btn-sm btn-ghost" type="button" data-act="save" title="用现在的方案和设置覆盖这份配置">覆盖保存</button>
+        <button class="btn btn-sm btn-ghost" type="button" data-act="export" title="存成文件，可以发给别人或换电脑时导入">导出</button>
+        <button class="btn btn-sm btn-danger-ghost" type="button" data-act="delete">删除</button>
+      </div>
+    </div>`).join('');
+}
+async function profileAct(action, name, extra) {
+  const r = await api('/api/profiles', Object.assign({ action, name }, extra || {}));
+  if (r.state) onState(r.state);
+  if (r.profiles) renderProfiles(r.profiles);
+  return r;
+}
+async function onProfileClick(e) {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  const name = b.closest('.prof-item').dataset.name;
+  const act = b.dataset.act;
+  try {
+    if (act === 'load') {
+      await profileAct('load', name);
+      toast('ok', `已载入配置「${name}」`, '方案和设置已经换好，点「一键替换」写进游戏。', 6000);
+      S.homes = null;
+    } else if (act === 'save') {
+      await profileAct('save', name);
+      toast('ok', `已覆盖保存「${name}」`);
+    } else if (act === 'delete') {
+      if (!confirm(`删除配置「${name}」？\n只删这份保存的配置，不影响游戏和现在的方案。`)) return;
+      await profileAct('delete', name);
+    } else if (act === 'export') {
+      const r = await api('/api/profiles', { action: 'export', name });
+      const blob = new Blob([JSON.stringify(r.file, null, 1)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `影之诗工具箱配置-${name}.json`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    }
+  } catch (err) { fail(err); }
+}
+async function onProfileSave() {
+  const inp = $('#profName');
+  const name = inp.value.trim();
+  if (!name) { inp.focus(); toast('warn', '先给这份配置起个名字'); return; }
+  if ((S.profiles || []).some((p) => p.name === name) && !confirm(`已经有叫「${name}」的配置了，要覆盖它吗？`)) return;
+  try {
+    await profileAct('save', name);
+    inp.value = '';
+    toast('ok', `已保存配置「${name}」`);
+  } catch (e) { fail(e); }
+}
+async function onProfileFile(e) {
+  const f = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  try {
+    const file = JSON.parse(await f.text());
+    await profileAct('import', '', { file });
+    toast('ok', '已导入配置', '在列表里点「载入」使用它。');
+  } catch (err) { fail(err instanceof SyntaxError ? new Error('文件内容不是配置文件') : err); }
 }
 
 /* ------------------------------------------------------------------ 主页插画 */
@@ -1524,6 +1793,26 @@ function bind() {
   $('#confirmNo').addEventListener('click', closeConfirm);
   $('#confirmYes').addEventListener('click', doRevert);
   $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('.tab'); if (b) setTab(b.dataset.tab); });
+  $('#btnSettings').addEventListener('click', () => { setTab('settings'); window.scrollTo(0, 0); });
+  $('#serverSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-kind]'); if (b) switchServer(b.dataset.kind); });
+  $('#themeSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-theme]'); if (b) saveUI({ theme: b.dataset.theme }); });
+  $('#accentSwatches').addEventListener('click', (e) => { const b = e.target.closest('.swatch[data-accent]'); if (b) saveUI({ accent: b.dataset.accent }); });
+  $('#accentCustom').addEventListener('input', (e) => applyUI(Object.assign({}, S.ui, { accent: e.target.value })));
+  $('#accentCustom').addEventListener('change', (e) => saveUI({ accent: e.target.value }));
+  $('#bgPick').addEventListener('click', () => $('#bgFile').click());
+  $('#bgFile').addEventListener('change', onBgFile);
+  $('#bgClear').addEventListener('click', onBgClear);
+  $('#bgAlpha').addEventListener('input', (e) => {
+    const v = +e.target.value;
+    $('#bgAlphaVal').textContent = `${v}%`;
+    applyUI(Object.assign({}, S.ui, { bgAlpha: v }));
+  });
+  $('#bgAlpha').addEventListener('change', (e) => saveUI({ bgAlpha: +e.target.value }));
+  $('#profSave').addEventListener('click', onProfileSave);
+  $('#profName').addEventListener('keydown', (e) => { if (e.key === 'Enter') onProfileSave(); });
+  $('#profList').addEventListener('click', onProfileClick);
+  $('#profImport').addEventListener('click', () => $('#profFile').click());
+  $('#profFile').addEventListener('change', onProfileFile);
   document.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.goto)));
   $('#homeClear').addEventListener('click', () => { S.homeSel = []; renderHomes(); saveHomes(); });
   $('#homeSearch').addEventListener('input', renderHomes);
@@ -1689,6 +1978,9 @@ function bind() {
   $('#btnLaunch').addEventListener('click', doLaunch);
   $('#verChip').addEventListener('click', onVersionClick);
   $('#fps120').addEventListener('change', onFpsToggle);
+  $('#btnIntlKey').addEventListener('click', openIntl);
+  $('#intlNo').addEventListener('click', closeIntl);
+  $('#intlYes').addEventListener('click', doIntlKey);
   $('#autoRescan').addEventListener('change', async (e) => {
     const on = e.target.checked;
     try {
@@ -1737,6 +2029,7 @@ function bind() {
 /* ------------------------------------------------------------------ 启动 */
 loadPrefs();
 mountPanes();
+phoneLayout();
 bind();
 $('#app').dataset.mstep = 'pick';
 try {

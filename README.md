@@ -67,6 +67,17 @@
 - 来源视频比原文件大时，手机版不会重新编码视频，这一项保持原样（其它照常替换）。
 - 游戏下载的热更新代码在 `Android/data/com.netease.yzs/files/Hotfix/Android/Release/`，卡面异画、主页插画语音和 120 帧的代码补丁改的是这一份（安装包里自带的那份改不了，游戏优先用下载的新版）。
 
+## 国际服（Steam / Epic）
+
+蒸汽 / Epic 版国际服（`ShadowverseWB.exe`）也支持，选游戏目录时选 `…\ShadowverseWorldsBeyonV4y` 即可：
+
+- **主战者换皮**：和国服一样（两服的缓存文件格式相同）。
+- **卡面异画**：支持。国际服没有 HybridCLR 热更新程序集，异画要用的三处代码逻辑直接编译在 `GameAssembly.dll` 里，工具改的是这些逻辑对应的原生机器码（卡面异画 5 个位置、主页插画语音 3 个位置），和国服补丁语义一致；「全部还原」时按记录写回原样。
+- **补丁自动适配游戏更新**：国际服的三个补丁（异画、主页语音、120 帧）都不写死地址——工具每次启动时会按「方法体里不会变的一段机器码特征」在 `GameAssembly.dll` 里现找补丁点，再按 PE 节表换算文件偏移。所以游戏更新后即使代码整体搬家（文件偏移、RVA 都变了）也能认出来，不用等工具更新；只有这些方法本身被改写（特征消失）时才会提示「认不出补丁点」，不会乱改。
+- **120 帧**：支持。改 `GameAssembly.dll` 里帧率函数的两个常数（同样按特征现找），效果和国服一样：打开后游戏设置里选「60」那一档实际跑 120 帧（国际服的档位文字改不了，界面上仍显示 60 / 30）。
+- **自动获取 meta 口令**：国际服的 `Persistent/meta` 用 SQLite3MC 加密，口令会随游戏更新变化。内置口令失效时，点顶栏的「国际服口令」，工具会短暂启动游戏一次（约 20 秒），用调试器在游戏读 meta 的地方读出口令，然后自动关掉游戏——只读口令，不改游戏的任何文件。口令存在工具数据目录的 `intl_meta_key.txt`，下次启动直接用。
+- **主页插画语音**：支持。和国服一样：把「没有语音包」的主页插画换成有语音的插画时，主数据里加一条「原插画 → 来源插画」的映射，再改游戏代码让语音包按映射后的插画 ID 加载（国际服改的是 `GameAssembly.dll` 里 `HomeView.SwitchSpine` 组 `dx_home_{ID}` 包名的那两处指令，同样按特征自动定位），于是直接播放来源插画自己的语音和台词。
+
 ## 工作原理（简述）
 
 - **不动资源索引**：游戏的 `Persistent/meta`（SQLite）一旦被改，游戏会认为缓存损坏，要求重新下载约 30GB 资源。所以工具**只读** meta，所有改动都是把新内容写进目标皮肤原有的缓存文件，文件大小保持不变。
@@ -132,7 +143,11 @@ svwb_skinswap/
   master.py              主数据（MessagePack + LZ4）读写
   gamefs.py              游戏目录的读写（电脑版直接读写；手机版换成经 Shizuku 的实现）
   hotfix.py              卡面异画、主页插画语音用的游戏代码补丁（HybridCLR 程序集 View.bytes）
+  hotfix_intl.py         国际服的卡面异画 + 主页插画语音补丁（GameAssembly.dll 的原生机器码，按特征自动定位）
   fps.py                 120 帧补丁（HybridCLR 程序集 Application.bytes / View.bytes）
+  fps_intl.py            国际服的 120 帧补丁（GameAssembly.dll 的原生机器码，按特征自动定位）
+  metakey.py             自动获取国际服 meta 口令（调试器读 sqlite3_key_v2 的参数，只读不写）
+  intl.py                国际服 meta 解密（用游戏自带的 libnative.dll，SQLite3MC）
   crypto.py              缓存文件的异或加解密
   winpick.py             Windows 原生“选择文件夹”对话框
   updates.py             检查新版本、取更新说明、下载并校验新版 exe（Windows 自带的 WinHTTP）

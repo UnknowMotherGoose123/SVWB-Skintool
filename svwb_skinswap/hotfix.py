@@ -11,7 +11,8 @@ CardUtils.ConvertStarterFullArtToNormalFullArt：原逻辑只有初始卡组的�
 两组补丁分开判断、分开打（只用到其中一种时另一种不改）。
 
 热更新有多份副本（安装包自带 / 游戏下载后拷出的补丁目录），游戏按版本号选一份加载，所以每份都改。
-文件前 10 字节异或 0x5A，没有校验；只原地改一个方法体，长度不变，和帧率工具的补丁互不影响。
+文件前 10 字节异或 0x5A，没有校验。帧率工具的补丁会把整块元数据搬到文件末尾，所以改元数据（方法入口）的那一处
+每次都按文件当前生效的元数据定位、还原（_premium_fix_edits），不能只信记录里的偏移。
 """
 import os
 import struct
@@ -277,17 +278,108 @@ def _premium_points(a, ms, callee):
         raise HotfixError('代码段末尾没有空余放新的函数')
     body_off = rptr + body_rva - va
     cur_body = bytes(a.raw[body_off:body_off + len(new_body)])
-    if not mine and cur_body != b'\x00' * len(new_body):
+    if not mine and cur_body not in (b'\x00' * len(new_body), new_body):
         raise HotfixError('代码段末尾的空余已被占用')
     new_vsz = max(orig_vsz, end)
     cur_vsz = struct.unpack_from('<I', a.raw, hoff + 8)[0]
     orig_rva = struct.unpack_from('<I', a.raw, rva_off)[0] if not mine else None
-    pts = [('高级异画判断：新函数', body_off, None if mine else b'\x00' * len(new_body), new_body, cur_body),
+    pts = [('高级异画判断：新函数', body_off, None if cur_body == new_body else b'\x00' * len(new_body), new_body, cur_body),
            ('高级异画判断：代码段长度', hoff + 8, None if cur_vsz == new_vsz else struct.pack('<I', orig_vsz),
             struct.pack('<I', new_vsz), struct.pack('<I', cur_vsz)),
            ('高级异画判断：函数入口', rva_off, None if mine else struct.pack('<I', orig_rva),
             struct.pack('<I', body_rva), struct.pack('<I', cur_rva))]
     return pts
+
+
+import re  # noqa: E402
+
+# 原版 IsHighPremiumCard 的完整方法体（tiny 头 0x7A = 30 字节 IL），中间是 4 个调用的 token
+_PREMIUM_ORIG_RE = re.compile(rb'\x7a\x02\x2d\x02\x16\x2a\x28.{4}\x6f.{4}\x02\x6f.{4}\x6f.{4}\x18\xfe\x01\x2a', re.S)
+
+
+def _premium_row(a):
+    ms = a.methods_of(TYPE_NS, TYPE_NAME)
+    rows = [(row, rva) for row, (nm, rva) in ms.items() if nm == PREMIUM]
+    return rows[0] if len(rows) == 1 else (None, None)
+
+
+def _body_ok(a, rva):
+    """rva 处是不是一个能解析的方法体（不是被清零的空余区）。"""
+    try:
+        off, n = a.code(rva)
+    except HotfixError:
+        return False
+    return 0 < n and off + n <= len(a.raw) and a.raw[off + n - 1] == 0x2A
+
+
+def _find_orig_premium(a, row, il_tail=None):
+    """在代码段里找原版 IsHighPremiumCard 的方法体，返回它的 RVA（找不到或不唯一返回 None）。
+    il_tail：已知的原方法体 IL 去掉开头 5 字节（从我们写的新方法体里取），有它就精确匹配。"""
+    text = next((s for s in a.sec_hdrs if s[0] == '.text'), None)
+    if not text:
+        return None
+    name, hoff, vsz, va, rsz, rptr = text
+    seg = bytes(a.raw[rptr:rptr + rsz])
+    if il_tail is not None:
+        pat = b'\x7a\x02\x2d\x02\x16\x2a' + il_tail
+        hits = [m.start() for m in re.finditer(re.escape(pat), seg)]
+    else:
+        hits = [m.start() for m in _PREMIUM_ORIG_RE.finditer(seg)]
+    if len(hits) > 1:
+        # 方法体按 MethodDef 顺序排：取前后两个方法之间的那个
+        lo = max((a.method(r)[1] for r in range(max(1, row - 8), row) if a.method(r)[1]), default=0)
+        hi = min((a.method(r)[1] for r in range(row + 1, min(a.n_methods, row + 8) + 1) if a.method(r)[1]),
+                 default=1 << 32)
+        hits = [h for h in hits if lo < va + h < hi]
+    return va + hits[0] if len(hits) == 1 else None
+
+
+def _premium_fix_edits(a, unpatch=False):
+    """按文件里**当前生效**的元数据（120 帧补丁会把整块元数据搬到文件末尾）处理高级异画补丁：
+    - 入口指向的方法体已经坏了（旧版还原时只改了搬走前的那份元数据，新函数却被清零了 → 游戏打开牌组/手牌卡死）：
+      把入口指回原版方法体；
+    - unpatch=True 且入口指向我们写的新函数：入口指回原版，新函数清零，代码段长度改回去。
+    返回 [(偏移, 新字节)]，不用改返回 []。"""
+    row, rva = _premium_row(a)
+    if not row or not rva:
+        return []
+    rva_off = a.m_start + (row - 1) * a.m_size
+    text = next((s for s in a.sec_hdrs if s[0] == '.text'), None)
+    if not text:
+        return []
+    name, hoff, vsz, va, rsz, rptr = text
+    callee = _callee(a)
+    if not _body_ok(a, rva):
+        orig = _find_orig_premium(a, row)
+        return [(rva_off, struct.pack('<I', orig))] if orig else []
+    if not unpatch or callee is None:
+        return []
+    off, n = a.code(rva)
+    body = bytes(a.raw[off:off + n])
+    if body[:8] != b'\x02\x28' + struct.pack('<I', callee) + b'\x10\x00':
+        return []
+    orig = _find_orig_premium(a, row, body[13:])
+    if not orig:
+        return []
+    edits = [(rva_off, struct.pack('<I', orig)), (off - 1, b'\x00' * (n + 1))]
+    if vsz == rva - va + n + 1:                 # 代码段长度是打补丁时加长的，正好到新函数末尾
+        edits.append((hoff + 8, struct.pack('<I', rva - va)))
+    return edits
+
+
+def repair(data_dir):
+    """检查所有副本，高级异画判断的入口坏了就指回原版。返回修好的副本路径列表。"""
+    fixed = []
+    for p in copies(data_dir):
+        try:
+            raw = gamefs.FS.read(p)
+            edits = _premium_fix_edits(_Asm(_plain(raw)))
+        except Exception:
+            continue
+        if edits:
+            _write_at(p, edits)
+            fixed.append(p)
+    return fixed
 
 
 HOME_TYPE = ('Wizard2.View', 'HomeView')
@@ -399,6 +491,7 @@ def apply(data_dir, card=True, home=False):
     """给所有副本打补丁（已打过的点跳过）。card：卡面异画那两处；home：主页插画语音包那一处。
     返回 (记录 {路径: [{'off', 'orig', 'new'}]}, 认不出的副本 [(路径, 原因)])。"""
     rec, bad = {}, []
+    repair(data_dir)                 # 旧版留下的坏入口（打开牌组/手牌卡死）先修好
     for st in status(data_dir):
         p = st['path']
         todo = []
@@ -425,11 +518,18 @@ def revert(rec):
         if isinstance(items, dict):            # v2.1.5 早期的记录：一份一个补丁点
             items = [items]
         try:
-            raw = gamefs.FS.read(p)
+            raw = bytearray(gamefs.FS.read(p))
+            # 高级异画判断按当前生效的元数据还原（开过 120 帧时元数据被搬走了，记录里的入口偏移是旧位置）
+            try:
+                pre = _premium_fix_edits(_Asm(_plain(bytes(raw))), unpatch=True)
+            except Exception:
+                pre = []
+            for off, data in pre:
+                raw[off:off + len(data)] = data
             edits = [(r['off'], bytes.fromhex(r['orig'])) for r in items
                      if raw[r['off']:r['off'] + len(bytes.fromhex(r['new']))] == bytes.fromhex(r['new'])]
-            if edits:
-                _write_at(p, edits)
+            if edits or pre:
+                _write_at(p, pre + edits)
                 n += 1
         except OSError:
             continue

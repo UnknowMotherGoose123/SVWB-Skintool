@@ -11,6 +11,7 @@ import ctypes
 import hashlib
 import os
 import shutil
+import time
 
 PLAIN_HEAD = b'SQLite format 3\x00'
 CIPHER_ID = 3                      # sqlite3mc_config(db, "cipher", 3)：游戏用的加密方案
@@ -63,6 +64,61 @@ def save_key(state_dir, key):
     os.makedirs(state_dir, exist_ok=True)
     with open(os.path.join(state_dir, KEY_FILE), 'wb') as fp:
         fp.write(key.strip())
+
+
+def capture_key(dat_dir, state_dir, timeout=90.0, restart=False, stop_game=True, log=None):
+    """自动获取国际服 meta 口令（Windows 电脑版），保存后返回 bytes。
+
+    做法（见 metakey 模块）：让游戏自己启动，在启动瞬间给 libnative!sqlite3_key_v2 下一次性断点，
+    断下时从 R8/R9 读出 44 字节口令，恢复断点、立刻脱离调试。只读取口令，不改游戏任何文件。
+    dat_dir 是 <游戏目录>/<xxx_Data>/Persistent/dat。
+    """
+    from . import metakey
+    dat_dir = os.path.abspath(dat_dir)
+    meta = os.path.join(os.path.dirname(dat_dir), 'meta')
+    if not os.path.isfile(meta):
+        raise IntlError('找不到国际服的 meta 文件：%s' % meta)
+    if not is_encrypted(meta):
+        raise IntlError('这份 meta 是明文的，不需要自动获取口令')
+    if not metakey.available():
+        raise IntlError('自动获取口令只支持 Windows 电脑版')
+    dll = libnative_path(meta)
+    if not dll:
+        raise IntlError('找不到游戏自带的 libnative.dll（应在 …_Data\\Plugins\\x86_64 下），无法验证口令')
+    os.makedirs(state_dir, exist_ok=True)
+    had_game = bool(metakey._pid())      # 我们启动之前游戏就在运行吗（那种情况 capture 会拒绝，不能杀）
+    try:
+        key = metakey.capture(dat_dir, timeout=timeout, restart=restart, log=log)
+    finally:
+        # 这一份游戏是我们为了取口令启动的（或按 restart 重启的），取完（不管成功失败）都关掉
+        if stop_game and (restart or not had_game):
+            metakey.stop_game(log=log)
+    # 用真实 meta 的副本验证一遍口令（刚启动的游戏可能还在写 meta，失败就等一下重试）
+    import tempfile
+    tmpdir = tempfile.mkdtemp(prefix='intl_key_', dir=state_dir)
+    src = os.path.join(tmpdir, 'meta.enc')
+    dst = os.path.join(tmpdir, 'meta.db')
+    last = None
+    try:
+        for _ in range(6):
+            try:
+                shutil.copyfile(meta, src)
+                if os.path.exists(dst):
+                    os.remove(dst)
+                _decrypt_copy(dll, src, dst, key)
+                last = None
+                break
+            except (OSError, IntlError) as ex:
+                last = ex
+                time.sleep(0.5)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    if last is not None:
+        raise IntlError('读到了口令，但用它解不开 meta：%s' % last)
+    save_key(state_dir, key)
+    if log:
+        log('已保存国际服 meta 口令（游戏更新后口令变了，再点一次自动获取即可）')
+    return key
 
 
 def _decrypt_copy(dll, src, dst, key):

@@ -34,6 +34,7 @@ from . import wwise  # noqa: E402
 from . import spine  # noqa: E402
 from . import usm  # noqa: E402
 from . import hotfix  # noqa: E402
+from . import hotfix_intl  # noqa: E402  国际服没有 Hotfix 程序集，异画补丁要打在 GameAssembly.dll 的原生代码上
 from . import gamefs  # noqa: E402   游戏目录的读写都经过它（手机版换成走 Shizuku 的实现）
 from . import intl  # noqa: E402     国际服：meta 是加密的，先解出一份普通 SQLite 副本再读
 from . import classic  # noqa: E402  初代（怀旧服）主战者移植
@@ -233,6 +234,21 @@ def model_bound(rows, deps, b):
     返回 (资源名集合, 来源模型名)。"""
     mb = f'Prefabs/LeaderSkin/class_{b}'
     return {d for d in deps.get(mb, ()) if d in rows and d != mb and is_skin_asset(d, b)}, mb
+
+
+SHARED_MAX = 12 * 1024 * 1024       # 并进来的共享依赖包总大小上限（再大原文件也放不下）
+
+
+def shared_deps(rows, deps, nb, na, b):
+    """来源包 nb 依赖、但目标 na 的依赖清单里没有的共享包（不是皮肤自己的资源，也不是公共的 shader 包）。
+    游戏加载资源时按 meta 的依赖表（r）先加载依赖包，用的是目标资源名，所以这些包不会被加载。"""
+    if not nb.startswith('Prefabs/'):
+        return []
+    have = deps.get(na, set())
+    out = sorted(d for d in deps.get(nb, ()) if d in rows and d not in have and d != 'shader'
+                 and not is_skin_asset(d, b))
+    total = sum(rows[d]['l'] for d in out)
+    return out if out and total <= SHARED_MAX else []
 
 
 def short(name):
@@ -1134,9 +1150,28 @@ class SkinSwapper:
             self._mirror_drop(h)
         if self.state.get('hotfix'):
             reverted += hotfix.revert(self.state['hotfix'])
+        try:
+            # 旧版（v2.3.4）先打异画补丁、后开 120 帧时，还原会把判断高级异画的入口弄坏（游戏打开牌组/手牌卡死），
+            # 没有记录也查一遍所有代码副本，坏了就指回原版
+            for p in hotfix.repair(self.data_dir):
+                self.log(f'已修复游戏代码 {p}：判断高级异画的函数入口损坏（会导致打开牌组/手牌时卡死）')
+        except Exception:
+            pass
         self.state = {'engine': 'inplace', 'files': {}, 'applied': []}
         self._save_state()
         return reverted, skipped
+
+    # ------------------------------------------------------------ intl
+    def is_intl(self):
+        """国际服的 meta 是加密的（国服是明文 SQLite）。"""
+        try:
+            return intl.is_encrypted(self.meta)
+        except OSError:
+            return False
+
+    def _code_patch(self):
+        """要改的游戏代码：国服是 Hotfix 程序集（View.bytes），国际服是 GameAssembly.dll 的原生代码。"""
+        return hotfix_intl if self.is_intl() else hotfix
 
     # ------------------------------------------------------------ apply
     @staticmethod
@@ -1226,7 +1261,8 @@ class SkinSwapper:
             if (card_code or home_voice) and MASTER_NAME in {n for n, _ in files.values()}:
                 # 卡面异画的人物动画按卡 ID 加载：改游戏代码让普通卡按主数据里的映射去找异画的动画；
                 # 主页插画的语音包按插画 ID 加载：同一张映射表，让没有语音的插画去加载来源插画的语音包
-                code_rec, bad = hotfix.apply(self.data_dir, card=card_code, home=bool(home_voice))
+                patch = self._code_patch()
+                code_rec, bad = patch.apply(self.data_dir, card=card_code, home=bool(home_voice))
                 for p, why in bad:
                     report.append(f'游戏代码：认不出 {p}（{why}），这份没改，卡面异画人物或主页插画语音可能不生效')
                 if code_rec:
@@ -1280,6 +1316,7 @@ class SkinSwapper:
         """生成每一项要写入的内容（不碰游戏文件，结果进缓存）。返回 (plan, {k: (明文, 日志, 统计)}, total)。"""
         plan = []
         merges = {}            # (A, 来源模型) -> [并进模型的来源依赖包]
+        shares = {}            # (A, 来源包) -> [目标不会加载的来源共享依赖包]（原样并进去，CAB 名不改）
         lsm = self._lsm(rows)
         deps = self._deps()
         for a, b, parts in swaps:
@@ -1310,6 +1347,12 @@ class SkinSwapper:
                     stats['no_target'] = stats.get('no_target', 0) + 1     # 原皮肤没有的来源资源，无法替换
                     continue
                 plan.append((a, b, nb, na))
+                shared = shared_deps(rows, deps, nb, na, b)
+                if shared:
+                    # 来源包引用的共享包（网易做的主页插画把特效材质/贴图拆成了十几个小包），
+                    # 游戏只按目标资源的依赖清单加载，目标没有的那些要并进来，否则材质丢失、画面出现紫色色块
+                    shares.setdefault((a, nb), []).extend(shared)
+                    stats['shared'] = stats.get('shared', 0) + len(shared)
         total = len(plan) + 1
 
         # 先全部读出来（来源和目标都按原始内容）
@@ -1339,6 +1382,11 @@ class SkinSwapper:
                 add_cabs(a, data)
                 got.append((nb, data))
             embeds[(a, mb)] = got
+        for (a, nb), names in shares.items():
+            for dn in names:
+                data = self._read_orig(rows[dn])
+                if data and data[:7] == b'UnityFS':
+                    embeds.setdefault((a, nb), []).append((dn, data, True))
 
         results, todo, futures = {}, [], {}
         video_pool = ThreadPoolExecutor(max_workers=2)    # 视频编码一开始就放到后台线程，和模型包处理全程并行
@@ -1354,7 +1402,7 @@ class SkinSwapper:
                     continue
                 emb = embeds.get((a, nb), [])
                 kv = nb.startswith(HOME_PREFAB) and self.home_voice_borrow(a, b, rows)
-                key = self._fit_key(a, b, nb, na, dst, data, cab_maps.get(a, {}), [d for _, d in emb], kv)
+                key = self._fit_key(a, b, nb, na, dst, data, cab_maps.get(a, {}), [e[1] for e in emb], kv)
                 hit = self._cache_get(key)
                 if hit is not None:
                     results[k] = hit
@@ -1481,10 +1529,19 @@ class SkinSwapper:
                     out = rewrite_bundle(data, b, a, cm, keep_voice)
                     if keep_voice:
                         notes.append(f'{short(na)}：原插画没有语音，台词保持来源插画的，游戏会直接加载来源插画的语音包')
-                    if emb:
+                    own = [(e[0], e[1]) for e in emb if len(e) == 2]
+                    shared = [(e[0], e[1]) for e in emb if len(e) == 3]
+                    if own:
                         # 模型自己的进化时间轴/特效：对象并进模型主文件，引用变成文件内引用
-                        out = merge_cabs(out, [rewrite_bundle(d, b, a, cm) for _, d in emb])
-                        notes.append(f'已把 {"、".join(short(dn) for dn, _ in emb)} 并入 {short(na)}')
+                        out = merge_cabs(out, [rewrite_bundle(d, b, a, cm) for _, d in own])
+                        notes.append(f'已把 {"、".join(short(dn) for dn, _ in own)} 并入 {short(na)}')
+                    if shared:
+                        # 共享依赖包（材质、特效贴图）原样并进来：别的包也在用它们，不改名
+                        try:
+                            out = merge_cabs(out, [d for _, d in shared])
+                            notes.append(f'{short(na)}：来源引用的 {len(shared)} 个共享材质/特效包原皮肤不会加载，已并入')
+                        except Exception as ex:
+                            notes.append(f'{short(na)}：来源引用的共享材质包合并失败（{ex}），游戏里可能出现紫色色块')
                     fitted = self._fit_bundle(out, dst['l'], na, notes, progress, k, total, cancel)
             elif data[:4] == b'AKPK':
                 data_a = self._read_orig(dst)
@@ -2342,9 +2399,10 @@ class SkinSwapper:
             return True, '卡牌风格语音设置有变化'
         if self.faces_effective() != norm_faces(self.state.get('card_faces')):
             return True, '卡面互换设置有变化'
-        if self.uses_foil_code() and any(st['state'] in ('orig', 'partial') for st in hotfix.status(self.data_dir)):
+        patch = self._code_patch()
+        if self.uses_foil_code() and any(st['state'] in ('orig', 'partial') for st in patch.status(self.data_dir)):
             return True, '游戏更新了代码文件，卡面异画需要重新替换一次'
-        if self.home_voice_map(want) and any(st['home'] == 'orig' for st in hotfix.status(self.data_dir)):
+        if self.home_voice_map(want) and any(st['home'] in ('orig', 'partial') for st in patch.status(self.data_dir)):
             return True, '游戏更新了代码文件，主页插画的语音需要重新替换一次'
         if self.logic_stale():
             return True, '工具更新了替换方式（修复了卡牌风格不生效等问题），需要重新替换一次'
