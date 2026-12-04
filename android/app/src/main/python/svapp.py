@@ -98,6 +98,86 @@ def _patch(server, core, fps, data_dir):
     def can_install(self):
         return False, '手机版不能自动更新，请装新版 APK'
 
+    def _scan_phone_packs(ext):
+        """经 Shizuku 扫描手机下载与常见网盘目录里的 .svpack / .svsleeve，按修改时间倒序返回 [(路径, 大小)]。"""
+        roots = [
+            '/storage/emulated/0/Download',
+            '/storage/emulated/0/Download/QQ',
+            '/storage/emulated/0/Download/WeiXin',
+            '/storage/emulated/0/Download/BaiduNetdisk',
+            '/storage/emulated/0/Documents',
+            '/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/QQfile_recv',
+            '/storage/emulated/0/Android/data/com.tencent.mm/MicroMsg/Download',
+            '/storage/emulated/0',
+            os.path.dirname(data_dir.rstrip('/')),
+        ]
+        found = []
+        seen = set()
+        for r in roots:
+            try:
+                ents = glist(r) or []
+            except Exception:
+                continue
+            for is_dir, size, mtime, name in ents:
+                if not is_dir and name.lower().endswith(ext) and size > 0:
+                    full = f'{r}/{name}'
+                    if full not in seen:
+                        seen.add(full)
+                        found.append((mtime, size, full))
+        found.sort(reverse=True)
+        return [(full, size) for _, size, full in found]
+
+    _orig_import_classic = B.import_classic
+    _orig_import_sleeve1 = B.import_sleeve1
+
+    def _android_import_pack(self, ext, label, sub_dir, prefix, cfg_key, orig_fn, activate_fn, path=None):
+        import time
+        from svmobile import gopen
+        if path:
+            return orig_fn(self, path)
+        hits = _scan_phone_packs(ext)
+        if not hits:
+            raise server.ApiError(
+                f'未在手机「Download（下载）」等常见目录找到 {ext} 文件。\n'
+                f'请先把电脑上的{label}（{ext}）传到手机「下载（Download）」文件夹后，再点导入。'
+            )
+        src_path, total = hits[0]
+        cur = self.cfg.get(cfg_key) or ''
+
+        def fn():
+            dst_dir = os.path.join(self.data_dir, sub_dir)
+            os.makedirs(dst_dir, exist_ok=True)
+            stamp = time.strftime('%Y%m%d-%H%M%S')
+            dst = os.path.join(dst_dir, f'{prefix}-{stamp}{ext}')
+            tmp = dst + '.tmp'
+            done = 0
+            self._progress(0, total, f'正在读取手机数据包 {os.path.basename(src_path)}…')
+            with gopen(src_path, 'rb') as fi, open(tmp, 'wb') as fo:
+                while True:
+                    b = fi.read(8 << 20)
+                    if not b:
+                        break
+                    fo.write(b)
+                    done += len(b)
+                    self._progress(done, total, f'正在复制数据包 {done >> 20} / {max(1, total >> 20)} MB')
+            os.replace(tmp, dst)
+            try:
+                return activate_fn(self, dst, cur)
+            except Exception:
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                raise
+
+        return self._start_task('import', '导入数据包', fn)
+
+    def import_classic(self, path=None):
+        return _android_import_pack(self, '.svpack', '一代主战者数据包', 'classic', 'classic', 'classic_pack', _orig_import_classic, B._activate_classic, path)
+
+    def import_sleeve1(self, path=None):
+        return _android_import_pack(self, '.svsleeve', '一代卡背数据包', 'sleeve1', 'sleeve1', 'sleeve1_pack', _orig_import_sleeve1, B._activate_sleeve1, path)
+
     def diag(self):
         import svdiag
         return svdiag.report(self)
@@ -106,6 +186,8 @@ def _patch(server, core, fps, data_dir):
     B.diag = diag
     B.open_path = open_path
     B.can_install = can_install
+    B.import_classic = import_classic
+    B.import_sleeve1 = import_sleeve1
 
 
 def _phone_web(src, data_dir):

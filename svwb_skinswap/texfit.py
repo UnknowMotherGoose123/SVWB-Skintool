@@ -14,7 +14,7 @@ import threading
 
 import attrs
 import UnityPy
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 from UnityPy.export.Texture2DConverter import image_to_texture2d
 
 UnityPy.config.FALLBACK_UNITY_VERSION = "2022.3.0f1"   # 游戏包里的版本号被抹掉了
@@ -159,19 +159,28 @@ def clamp_premultiplied(img: Image.Image) -> Image.Image:
     return Image.merge('RGBA', (ImageChops.darker(r, a), ImageChops.darker(g, a), ImageChops.darker(b, a), a))
 
 
-def resize_rgba(img: Image.Image, size, pma: bool) -> Image.Image:
+def resize_rgba(img: Image.Image, size, pma: bool, sharpen: bool = False) -> Image.Image:
     """缩放 RGBA 画面。
     Pillow 缩放 RGBA 时会自己先预乘再还原，对直通透明度的图是对的；
     但预乘图再预乘一次，边缘会被不透明像素的颜色“撑亮”（RGB > A），游戏里就是一圈白点。
-    所以预乘图逐通道缩放（缩小用面积平均，不产生振铃），最后再把 RGB 限制在 A 以内。"""
+    预乘图逐通道用 Lanczos 保持清晰轮廓，必要时对 RGB 做温和保锐，最后 clamp 把 RGB 严格限制在 A 以内。"""
     size = tuple(size)
     if img.size == size:
         return img
+    up = size[0] > img.width or size[1] > img.height
+    do_sharp = sharpen and max(size) >= 512 and (up or size[0] <= img.width * 0.98 or size[1] <= img.height * 0.98)
     if not pma:
-        return img.resize(size, Image.LANCZOS)
-    shrink = size[0] <= img.width and size[1] <= img.height
-    flt = Image.BOX if shrink else Image.BILINEAR
-    return clamp_premultiplied(Image.merge('RGBA', [band.resize(size, flt) for band in img.split()]))
+        out = img.resize(size, Image.LANCZOS)
+        if do_sharp:
+            r, g, b, a = out.split()
+            flt = ImageFilter.UnsharpMask(radius=1.0, percent=60 if up else 40, threshold=2)
+            out = Image.merge('RGBA', (r.filter(flt), g.filter(flt), b.filter(flt), a))
+        return out
+    bands = [band.resize(size, Image.LANCZOS) for band in img.split()]
+    if do_sharp:
+        flt = ImageFilter.UnsharpMask(radius=1.0, percent=60 if up else 40, threshold=2)
+        bands = [bands[0].filter(flt), bands[1].filter(flt), bands[2].filter(flt), bands[3]]
+    return clamp_premultiplied(Image.merge('RGBA', bands))
 
 
 def _encode(img: Image.Image, fmt, width, height, mips, pma=False):
@@ -348,6 +357,78 @@ def can_resize(data_a: bytes, data_b: bytes) -> bool:
         return False
 
 
+def _fit_user_image(img: Image.Image, size, fit: str = 'cover', centering=(0.5, 0.5)) -> Image.Image:
+    """将用户图片按 cover（居中/指定焦点等比裁切填满）或 contain（等比完整放入黑底）适配为指定 RGBA 尺寸。"""
+    w, h = int(size[0]), int(size[1])
+    src = img.convert('RGBA')
+    if fit == 'contain':
+        tw, th = src.size
+        ratio = min(w / max(1, tw), h / max(1, th))
+        nw, nh = max(1, int(round(tw * ratio))), max(1, int(round(th * ratio)))
+        scaled = src.resize((nw, nh), Image.LANCZOS)
+        canvas = Image.new('RGBA', (w, h), (0, 0, 0, 255))
+        canvas.paste(scaled, ((w - nw) // 2, (h - nh) // 2), scaled)
+        return canvas
+    fitted = ImageOps.fit(src, (w, h), method=Image.LANCZOS, centering=centering)
+    if fitted.mode != 'RGBA':
+        fitted = fitted.convert('RGBA')
+    return fitted
+
+
+def repaint_bundle_image(data_a: bytes, img: Image.Image, fit: str = 'cover',
+                         bits: int = 0, scale: float = 1.0, centering=(0.5, 0.5)) -> bytes:
+    """将一张外部图片（PIL.Image）按目标包原有格式和结构画进纹理包 A，用于自定义卡面。"""
+    env_a = UnityPy.load(data_a)
+    ta = sorted([o.read() for o in env_a.objects if o.type.name == 'Texture2D'], key=lambda t: t.m_Name)
+    if not ta:
+        raise ValueError('目标包里没有纹理')
+    bufs = _resS_bufs(env_a)
+    resized = False
+    for t in ta:
+        w, h = t.m_Width, t.m_Height
+        if scale < 1:
+            w = max(16, int(round(t.m_Width * scale / 4)) * 4)
+            h = max(16, int(round(t.m_Height * scale / 4)) * 4)
+        rendered = _fit_user_image(img, (w, h), fit=fit, centering=centering)
+        if bits:
+            rendered = posterize(rendered, bits, False)
+        mips = t.m_MipCount or 1
+        if mips > 1 and (w, h) != (t.m_Width, t.m_Height):
+            mips = min(mips, int(math.log2(max(w, h))) + 1)
+        new = _encode(rendered, t.m_TextureFormat, w, h, mips, False)
+        sd = t.m_StreamData
+        if (w, h) != (t.m_Width, t.m_Height):
+            resized = True
+            t.m_Width, t.m_Height = w, h
+            if t.m_MipCount is not None:
+                t.m_MipCount = mips
+            t.m_CompleteImageSize = len(new)
+            if sd and sd.path and sd.size:
+                node = _node_name(sd.path)
+                if node not in bufs:
+                    raise ValueError(f'找不到纹理数据 {sd.path}')
+                bufs[node] += b'\x00' * (-len(bufs[node]) % 16)
+                sd.offset, sd.size = len(bufs[node]), len(new)
+                bufs[node] += new
+            else:
+                t.image_data = new
+            t.save()
+        elif sd and sd.path and sd.size:
+            node = _node_name(sd.path)
+            if node not in bufs or len(new) != sd.size:
+                raise ValueError(f'纹理数据长度不一致 {len(new)} != {sd.size}')
+            bufs[node][sd.offset:sd.offset + sd.size] = new
+        else:
+            if len(new) != len(t.image_data or b''):
+                raise ValueError('内嵌纹理长度不一致')
+            t.image_data = new
+            t.save()
+    if resized:
+        bufs = _compact_resS(env_a, bufs, ta)
+    _put_resS(env_a, bufs)
+    return env_a.file.save(packer=_flags(env_a))
+
+
 def repaint_bundle(data_a: bytes, data_b: bytes, bits: int = 0, scale: float = 1.0) -> bytes:
     """来源画面写进目标包（目标包的名字、CAB、格式不变）。失败抛异常。
     纹理只被一个 Sprite 使用时，Sprite 的区域/网格换成来源的（换算到目标纹理上），来源人物不会被原皮肤的轮廓裁掉；
@@ -377,7 +458,7 @@ def repaint_bundle(data_a: bytes, data_b: bytes, bits: int = 0, scale: float = 1
             w, h = t.m_Width, t.m_Height      # Sprite 换算不了：尺寸保持原样
         img = s.image.convert('RGBA')
         pma = is_premultiplied(img)
-        img = resize_rgba(img, (w, h), pma)
+        img = resize_rgba(img, (w, h), pma, sharpen=True)
         if bits:
             img = posterize(img, bits, pma)
         mips = t.m_MipCount or 1
@@ -455,8 +536,24 @@ def _compact_resS(env, bufs, texs):
     return new_bufs
 
 
-def shrink_bundle(data: bytes, scale: float) -> bytes:
-    """把包里所有纹理按 scale 缩小（宽高同比，按 4 对齐），重建 .resS。"""
+def has_bg_texture(data: bytes) -> bool:
+    """包里是否存在尺寸>=1024 且命名含 _bg 的背景大纹理（且同时存在面积更大的主体纹理）。"""
+    try:
+        env = UnityPy.load(data)
+        sizes = [(t.m_Name or '', t.m_Width * t.m_Height)
+                 for o in env.objects if o.type.name == 'Texture2D'
+                 for t in [o.read()] if max(t.m_Width, t.m_Height) >= 1024]
+        if len(sizes) < 2:
+            return False
+        mx = max(a for _, a in sizes)
+        return any('_bg' in nm.lower() and a < mx for nm, a in sizes)
+    except Exception:
+        return False
+
+
+def shrink_bundle(data: bytes, scale: float, bg_scale: float = None, sharpen: bool = True) -> bytes:
+    """把包里纹理缩小（宽高同比，按 4 对齐），重建 .resS。
+    可选 bg_scale：若包里同时有更大的主体纹理和 *_bg 背景纹理，背景单独按 bg_scale 缩放，保住主体高分辨率。"""
     env = UnityPy.load(data)
     bufs = _resS_bufs(env)
     new_bufs = {name: bytearray() for name in bufs}
@@ -487,12 +584,16 @@ def shrink_bundle(data: bytes, scale: float) -> bytes:
         sd['offset'] = append(node, blob)
         o.save_typetree(tt)
 
-    texs = [o for o in env.objects if o.type.name == 'Texture2D']
-    for o in texs:
-        t = o.read()
+    tex_reads = [(o, o.read()) for o in env.objects if o.type.name == 'Texture2D']
+    max_area = max((t.m_Width * t.m_Height for _, t in tex_reads), default=0)
+    for _o, t in tex_reads:
         sd = t.m_StreamData
-        if max(t.m_Width, t.m_Height) < 1024:
-            # 小纹理（粒子特效等）原样保留，只搬数据
+        is_bg = ('_bg' in (t.m_Name or '').lower()) and (t.m_Width * t.m_Height) < max_area
+        cur_scale = bg_scale if (bg_scale is not None and is_bg) else scale
+        w = max(4, int(round(t.m_Width * cur_scale / 4)) * 4)
+        h = max(4, int(round(t.m_Height * cur_scale / 4)) * 4)
+        if max(t.m_Width, t.m_Height) < 1024 or cur_scale >= 0.999 or (w, h) == (t.m_Width, t.m_Height):
+            # 小纹理或无需缩放的纹理原样保留，只搬数据
             if sd and sd.path and sd.size:
                 node = _node_name(sd.path)
                 blob = bytes(bufs[node][sd.offset:sd.offset + sd.size])
@@ -500,13 +601,11 @@ def shrink_bundle(data: bytes, scale: float) -> bytes:
                 t.save()
             continue
         img = t.image.convert('RGBA')
-        w = max(4, int(round(t.m_Width * scale / 4)) * 4)
-        h = max(4, int(round(t.m_Height * scale / 4)) * 4)
         mips = t.m_MipCount or 1
         if mips > 1:
             mips = min(mips, int(math.log2(max(1, min(w, h)))) + 1)
         pma = is_premultiplied(img)
-        img = resize_rgba(img, (w, h), pma)
+        img = resize_rgba(img, (w, h), pma, sharpen=sharpen and not is_bg)
         new = _encode(img, t.m_TextureFormat, w, h, mips, pma)
         t.m_Width, t.m_Height = w, h
         if t.m_MipCount is not None:

@@ -36,7 +36,23 @@ def main():
             s.reconfigure(encoding='utf-8', errors='replace')
         except Exception:
             pass
-    build('Shadowverse-Toolbox', 'ShadowverseToolbox', 'run_skinswap.py', [
+    extra = []
+    # 语音包校验值搜索（长度除以 32 余数不到 8 的语音包，native/xxclaw.c 编译）、二代进化特效烘焙数据（一代主战者用）
+    for rel, dst in ((r'svwb_skinswap\native\xxclaw.dll', 'svwb_skinswap/native'),
+                     (r'svwb_skinswap\data\wb_fx.zip', 'svwb_skinswap/data'),
+                     # 一代豪华皮肤的背景骨骼（3304 万花凤凰的神殿等 6 位，tools/build_classic_bg.py）
+                     (r'svwb_skinswap\data\classic_bg.zip', 'svwb_skinswap/data'),
+                     # 一代豪华皮肤的专属进化粒子特效（烘焙好的逐帧数据，tools/build_classic_pfx.py）
+                     (r'svwb_skinswap\data\classic_pfx.zip', 'svwb_skinswap/data'),
+                     # 一代主战者重绘边框 & 进化/超进化点边框（tools/build_classic_frames.py）
+                     (r'svwb_skinswap\data\classic_frames.zip', 'svwb_skinswap/data'),
+                     # 赛马娘的 3D 渲染帧太大，不打进 exe：影之诗赛马娘动画数据.zip 放在 exe 旁边（classic._classic_idle_zip）
+                     # Wwise Vorbis 解码用的 aoTuV 打包码本（来自 ww2ogg），普通换皮语音放不下时重编要用
+                     (r'svwb_skinswap\data\packed_codebooks_aoTuV_603.bin', 'svwb_skinswap/data')):
+        if os.path.exists(os.path.join(ROOT, rel)):
+            extra += ['--add-data', os.path.join(ROOT, rel) + os.pathsep + dst]
+    build('Shadowverse-Toolbox', 'ShadowverseToolbox', 'run_skinswap.py', extra + [
+        '--add-data', os.path.join(ROOT, 'svwb_skinswap', 'data', 'avatar_thumbs') + os.pathsep + 'svwb_skinswap/data/avatar_thumbs',
         '--add-data', os.path.join(ROOT, 'svwb_skinswap', 'web') + os.pathsep + 'svwb_skinswap/web',
         '--collect-all', 'UnityPy',
         '--collect-all', 'texture2ddecoder',

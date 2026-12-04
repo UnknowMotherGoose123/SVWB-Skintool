@@ -6,6 +6,7 @@
 被改的原文件先备份，还原时原样拷回。字幕在 Master/mastermemory.bytes 中同理处理。
 """
 import base64
+import functools
 import glob
 import hashlib
 import json
@@ -25,8 +26,8 @@ import UnityPy  # noqa: E402
 import math  # noqa: E402
 
 from .crypto import xor_file, checksum  # noqa: E402
-from .texfit import repaint_bundle, shrink_bundle, merge_cabs, has_textures, can_resize, shutdown_pool  # noqa: E402
-from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+from .texfit import repaint_bundle, repaint_bundle_image, shrink_bundle, merge_cabs, has_textures, can_resize, has_bg_texture, shutdown_pool  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor, as_completed  # noqa: E402
 import threading  # noqa: E402
 from .texfit import estimate_lzma_size  # noqa: E402
 from .master import MasterMemory  # noqa: E402
@@ -38,6 +39,10 @@ from . import hotfix_intl  # noqa: E402  国际服没有 Hotfix 程序集，异�
 from . import gamefs  # noqa: E402   游戏目录的读写都经过它（手机版换成走 Shizuku 的实现）
 from . import intl  # noqa: E402     国际服：meta 是加密的，先解出一份普通 SQLite 副本再读
 from . import classic  # noqa: E402  初代（怀旧服）主战者移植
+from . import sleeve1  # noqa: E402  一代卡背
+from . import xxforge  # noqa: E402  语音包要让整个文件的 xxHash64 和资源索引里记的一样，游戏才会用
+from . import darkframe  # noqa: E402  暗金卡框：把默认卡框资源换成暗金框的
+from . import thirdmod  # noqa: E402   第三方主战者 Mod 自动扫描与读取
 
 UnityPy.config.FALLBACK_UNITY_VERSION = "2022.3.0f1"
 
@@ -61,6 +66,9 @@ ASSET_PATTERNS = [re.compile(p) for p in (
     r'^sound/(?:Windows|Android)/d/[^/]+/(dx_btl|dx_fesbattle_button|dx_fesbattle_npc|dx_home)_\d+\.pck$',
     r'^sound/(?:Windows|Android)/f/(fx_evo|fx_mt_cl|bg_oneshot_home|bg_oneshot_home02|bg_loop_home)_\d+\.pck$',
 )]
+ASSET_ANY = re.compile('|'.join(p.pattern for p in ASSET_PATTERNS))
+TOKEN_NUM_RE = re.compile(r'(?<!\d)(\d{3,10})(?!\d)')
+LABEL_NUM_RE = re.compile(r'\d{3,10}')
 
 # 字幕/名字等文本标签
 LABEL_PATTERN = r'^(ET_[A-Za-z0-9]+_|ET_[A-Za-z0-9]+_[A-Za-z0-9]+_|LSPT_[NCI]|HomeIllustMessageText_dx_home_|HomeIllustrationName_){id}(_ENG|_\d+)?$'
@@ -93,10 +101,15 @@ CATEGORIES = [
 PART_KEYS = [k for k, _, _ in CATEGORIES] + ['subtitle']
 
 
+SLEEVE_PARTS = ('sleeve',)   # 卡背替换：A、B 是卡背 ID（Sleeve 表），资源是 Sleeve/Materials/sleeve_<ID>_M（整包换，见 _compute）
+
+
 def norm_parts(parts):
-    """None / 全选 → None（全部替换）；否则排好序的元组（只保留认识的部分）。"""
+    """None / 全选 → None（全部替换）；否则排好序的元组（只保留认识的部分）。卡背方案固定是 ('sleeve',)。"""
     if parts is None:
         return None
+    if 'sleeve' in [str(x) for x in parts]:
+        return SLEEVE_PARTS
     sel = {str(x) for x in parts} & set(PART_KEYS)
     return None if sel == set(PART_KEYS) else tuple(sorted(sel))
 
@@ -148,6 +161,53 @@ def norm_faces(x):
     return sorted(out)
 
 
+FOIL_SCENE_LABELS = {'battle': '战斗中', 'deck': '查看与编辑牌组', 'collection': '收藏与卡牌详情'}
+
+
+def norm_foil_scenes(x):
+    """普卡显示为闪卡的生效场景列表：按固定顺序去重保留合法场景 key。"""
+    s = set(x or ()) if isinstance(x, (list, tuple, set)) else set()
+    return [k for k in hotfix.FOIL_SCENES if k in s]
+
+
+def norm_custom_cards(d):
+    """自定义卡面设置统一成 {str 卡 ID: {'cid': int, 'fit': 'cover'|'contain', 'evoSame': bool,
+    'normal': {'file': str, 'sha1': str}, 'evo': {'file': str, 'sha1': str}|None}}。"""
+    out = {}
+    if not isinstance(d, dict):
+        return out
+    for k in sorted(d.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
+        v = d.get(k)
+        if not isinstance(v, dict):
+            continue
+        try:
+            cid = int(v.get('cid', k))
+        except (TypeError, ValueError):
+            continue
+        norm = v.get('normal')
+        if not isinstance(norm, dict) or not norm.get('file') or not norm.get('sha1'):
+            continue
+        evo = v.get('evo')
+        evo_clean = {'file': str(evo['file']), 'sha1': str(evo['sha1'])} if (
+            isinstance(evo, dict) and evo.get('file') and evo.get('sha1')) else None
+        fit = 'contain' if v.get('fit') == 'contain' else 'cover'
+        out[str(cid)] = {
+            'cid': cid,
+            'fit': fit,
+            'evoSame': bool(v.get('evoSame', True)),
+            'normal': {'file': str(norm['file']), 'sha1': str(norm['sha1'])},
+            'evo': evo_clean,
+        }
+    return out
+
+
+def custom_cards_sig(d):
+    """返回自定义卡面的不可变比较签名列表，忽略本地路径变化，仅比对配置与图片摘要。"""
+    nc = norm_custom_cards(d)
+    return [(k, v['fit'], v['evoSame'], v['normal']['sha1'], v['evo']['sha1'] if v['evo'] else '')
+            for k, v in nc.items()]
+
+
 IMAGE_KINDS = {
     'thumb': [('UI/LeaderSkinThumbnail/utx_base_leaderskin_thumbnail_{id}', (342, 370)),
               ('UI/ClassChar/utx_pict_leader_{id}_00', (370, 370))],
@@ -164,6 +224,8 @@ IMAGE_KINDS = {
     'card': [('Card/Header/log_{id}0', None)],                 # 卡牌在卡组列表里的横条图（普通卡 ID）
     'home': [('UI/Home/utx_pict_Illustration_{id}', (480, 480))],               # 主页插画（插画 ID）
     'cardtex': [('Assets/_Wizard2Resources/Card/Textures/{id}', (300, 300))],   # 卡面贴图（卡面资源 ID）
+    'sleeve': [('Sleeve/Materials/sleeve_{id}_M', (360, 360)),                  # 卡背（卡背 ID）
+               ('Assets/_Wizard2Resources/Sleeve/Textures/sleeve_{id}', (360, 360))],
 }
 
 
@@ -189,9 +251,18 @@ FRAME_PARTS = ('battle_ui', 'evo_point')
 #   6：卡牌风格和卡面异画同时选时，风格的改动被异画那步覆盖（v2.2.0 的 bug，只比主数据）
 #   7：主页插画原本没有语音时借用来源插画的语音包（主数据加映射行，只比主数据）
 #   8：卡面异画不再改 FoilType（改了会合成不了没有的卡），改用代码补丁判断高级异画
-APPLY_LOGIC = 8
+#   9：暗金卡框不再给纹章/激奏等关联卡补「默认暗金框」（它们不管从哪来都变成暗金框，只比主数据）
+#  12：默认主战者（1001～1007）换皮时按来源的关联卡/回归插画 ID 自动替换主页插画，修复同 ID 冲突报错
+#  13：支持自定义卡面贴图包替换（Assets/_Wizard2Resources/Card/Textures、MaterialsLow、Header）
+APPLY_LOGIC = 13
 MERGE_LOGIC = 4
 IMAGE_LOGIC = 5
+
+# 初代回归主战者（1101～1115）在 HomeIllustrationMaster 里的插画 ID（亚里莎..伊昂对应 2001..2008）
+CLASSIC_RETURN_HOME = {
+    '1101': '2001', '1102': '2002', '1103': '2003', '1104': '2004',
+    '1105': '2005', '1115': '2006', '1106': '2007', '1107': '2008',
+}
 
 
 def is_special(row):
@@ -242,7 +313,7 @@ SHARED_MAX = 12 * 1024 * 1024       # 并进来的共享依赖包总大小上限
 def shared_deps(rows, deps, nb, na, b):
     """来源包 nb 依赖、但目标 na 的依赖清单里没有的共享包（不是皮肤自己的资源，也不是公共的 shader 包）。
     游戏加载资源时按 meta 的依赖表（r）先加载依赖包，用的是目标资源名，所以这些包不会被加载。"""
-    if not nb.startswith('Prefabs/'):
+    if not nb.startswith(('Prefabs/', 'Sleeve/')):
         return []
     have = deps.get(na, set())
     out = sorted(d for d in deps.get(nb, ()) if d in rows and d not in have and d != 'shader'
@@ -263,6 +334,7 @@ def categorize(name):
     return 'other'
 
 
+@functools.lru_cache(maxsize=2048)
 def tok(sid):
     return re.compile(r'(?<!\d)' + re.escape(str(sid)) + r'(?!\d)')
 
@@ -272,7 +344,7 @@ def rep(s, b, a):
 
 
 def is_skin_asset(name, sid):
-    return bool(tok(sid).search(name)) and any(p.search(name) for p in ASSET_PATTERNS)
+    return bool(tok(sid).search(name)) and bool(ASSET_ANY.search(name))
 
 
 # ======================================================================= game paths
@@ -296,11 +368,15 @@ def game_running():
         out = subprocess.run(['tasklist', '/fo', 'csv', '/nh'], capture_output=True, text=True,
                              encoding='mbcs', errors='ignore', timeout=10,
                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).stdout
+        skip = ('unitycrashhandler', 'unicrashreporter', 'crashhunter', 'crashpad', 'werfault')
         for line in out.splitlines():
-            name = line.split('","')[0].strip('"')
+            parts = [x.strip('"') for x in line.split('","')]
+            name = parts[0] if parts else ''
             low = name.lower()
             if low == own or '换皮' in name or '工具' in name or 'skinswap' in low or 'toolbox' in low:
-                continue          # 本工具自己（Shadowverse-Toolbox / 旧名“影之诗WB换皮工具”）、独立的“影之诗WB帧率工具"
+                continue          # 本工具自己（Shadowverse-Toolbox / 旧名“影之诗WB换皮工具”）、独立的“影之诗WB帧率工具”
+            if low.startswith(skip):
+                continue          # Unity 崩溃报告/错误上报进程，游戏退出后可能还挂一会儿
             if '影之诗' in name or 'shadowverse' in low:
                 return name
     except Exception:
@@ -575,7 +651,7 @@ BACKUP_DIRNAME = 'backup'
 from .usm import Cancelled, _check  # noqa: E402,F401  后台预计算的取消信号
 
 
-FIT_CACHE_VER = 'fit-2026.11.28-1'      # 处理算法有变化时改这里，让旧缓存失效
+FIT_CACHE_VER = 'fit-2026.12.02-1'      # 处理算法有变化时改这里，让旧缓存失效
 FIT_CACHE_LIMIT = 3 * 1024 ** 3          # 结果缓存最多占 3GB，超出删最久没用的
 
 
@@ -587,11 +663,48 @@ def fit_size(kind, plain: bytes, size: int):
             plain = env.file.save(packer='lzma')
         except Exception:
             return None
+    if len(plain) > size and kind == 'master':
+        # 主数据放不下时，把最大的几张表重新用高强度 LZ4 压一遍（内容不变，只是压缩率更高），
+        # 通常能腾出几百 KB。典型场景：暗金卡框要往 CardStyleResource 里补几百行。
+        try:
+            mm = MasterMemory(plain)
+            for name in sorted(mm.header, key=lambda n: -mm.header[n][1])[:8]:
+                mm.set_table(name, mm.table(name), high=True)
+                plain = mm.build()
+                if len(plain) <= size:
+                    break
+        except Exception:
+            return None
     if len(plain) > size:
         return None
     if kind == 'raw' and len(plain) != size:
         return None                        # 不认识格式的文件（如 CRI 视频）只在大小完全一致时替换
     return plain + b'\x00' * (size - len(plain))
+
+
+def pck_room(size):
+    """大小为 size 的语音包里，内容最多能有多长（后面要留出伪造校验值的 8 字节段）；做不到返回 None。"""
+    # 尾部有完整 8 字节段时直接解；没有（长度除以 32 余数不到 8，180 个对战语音包里 40 个）时改最后一个整块、
+    # 用 xxclaw.dll 搜索（几秒到几十秒），内容要在那一块之前结束
+    return xxforge.room(size)
+
+
+def forge_pck(plain: bytes, content_len: int, row):
+    """语音/音效包（Wwise .pck）写进游戏前：让加密后整个文件的 xxHash64 等于资源索引（meta 的 c 列）里记的值。
+    2026-11-30 实测：游戏读 .pck 时会核对这个哈希，对不上整个包都不用（换皮后整包无声，连没改的原版台词也没声音）；
+    图片、模型不核对。做法：内容后面是补零区，改补零区里最后一个 8 字节段（xxforge）。
+    返回 (伪造后的明文, None) 或 (None, 原因)。文件长度除以 32 余数不到 8、或补零区不够时做不到。"""
+    l = row['l']
+    if len(plain) != l:
+        return None, '大小和原文件不一样'
+    enc = xor_file(plain, row['e'])
+    try:
+        forged = xxforge.forge(enc, row['c'] & ((1 << 64) - 1), max(content_len, 257))
+    except xxforge.ForgeError:
+        return None, '这个语音包的长度没法让游戏的校验通过'
+    if checksum(forged) != row['c']:
+        return None, '校验值没对上'
+    return xor_file(forged, row['e']), None
 
 
 def sha1(b: bytes) -> str:
@@ -625,6 +738,7 @@ class SkinSwapper:
         self.backup_dir = os.path.join(state_dir, BACKUP_DIRNAME, key)
         self.cache_dir = os.path.join(state_dir, 'fitcache')
         self._io_lock = threading.RLock()      # 读写游戏文件互斥：替换/还原 与 后台预计算 不能同时进行
+        self._meta_cache_lock = threading.Lock()
         self._pre_lock = threading.Lock()
         self._pre = None
         self.card_art = []                      # 卡面换成动态异画的卡（普通卡 ID），见 _rewrite_cards
@@ -632,9 +746,21 @@ class SkinSwapper:
         self.card_quiet = []                    # 卡面异画里关掉入场立绘演出的卡（普通卡 ID），见 _quiet_summons
         self.card_style_keepvoice = []          # 卡牌风格里保留原版语音的卡（普通卡 ID），见 _rewrite_card_styles
         self.card_style_voice = True            # 总开关：风格的语音也一起换；关掉 = 所有风格都保留原版语音
+        self.frame_gold = False                 # 暗金卡框：让有暗金框版本的卡显示官方暗金框，见 darkframe
+        self._gold_rows = 0
+        self.foil_scenes = []                   # 普卡显示为闪卡的生效场景（'battle'|'deck'|'collection'）
+        self.names = {}                         # 卡牌改名：{基础卡 ID: 新名字}，见 _rewrite_master
+        # 乐园小人：[(槽位, 原来的模型名, 显示成的模型名)]，只改 master 表里对应行的模型名，
+        # 让同一个装扮部件直接加载另一个已有模型；见 _rewrite_master / AVATAR_SLOTS
+        self.avatar = []
         self.card_faces = []                    # 卡面互换：[[目标卡, 来源卡, 语音也换]]（普通卡 ID），见 _rewrite_card_faces
+        self.custom_cards = {}                  # 自定义卡面：{卡 ID: {'cid', 'fit', 'evoSame', 'normal', 'evo'}}
+        self.custom_cards_dir = os.path.join(state_dir, 'custom_cards')
+        self.mods_dir = os.path.join(state_dir, 'mods')
         self.classic_pack = None                # 一代主战者数据包（classic.Pack），由界面后端设置
+        self.sleeve1 = None                     # 一代卡背数据包（sleeve1.SleevePack），由界面后端设置
         self.classic = []                       # 一代主战者：[[目标皮肤 ID, 一代主战者 ID]]，见 _classic_files
+        self.last_stats = {}
         self.mirror_dir = MIRROR(self.persist, key) if MIRROR else None
         self.state = self._load_state()
         self.adopted = 0
@@ -834,26 +960,127 @@ class SkinSwapper:
     def _read_row_file(self, row):
         return self._read_orig(row)
 
+    def _master(self, rows=None):
+        """只读 MasterMemory 实例（按主数据哈希缓存，避免各个列表接口重复反序列化）。"""
+        rows = rows or self._rows()
+        mrow = rows.get(MASTER_NAME)
+        if not mrow:
+            return None
+        with self._meta_cache_lock:
+            c = getattr(self, '_master_cache', None)
+            if c and c[0] == mrow['h']:
+                return c[1]
+        data = self._read_orig(mrow)
+        if not data:
+            return None
+        mm = MasterMemory(data)
+        with self._meta_cache_lock:
+            self._master_cache = (mrow['h'], mm)
+        return mm
+
+    def _labels(self, rows=None):
+        """缓存标签字典 {key: text} 及按数字分桶的标签键列表，加速 catalogue/preview 查询。"""
+        rows = rows or self._rows()
+        mrow = rows.get(MASTER_NAME)
+        if not mrow:
+            return {}, {}
+        with self._meta_cache_lock:
+            c = getattr(self, '_labels_cache', None)
+            if c and c[0] == mrow['h']:
+                return c[1], c[2]
+        mm = self._master(rows)
+        if not mm:
+            return {}, {}
+        labels = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        by_id = {}
+        for k in labels:
+            for m in LABEL_NUM_RE.finditer(k):
+                by_id.setdefault(m.group(0), []).append(k)
+        with self._meta_cache_lock:
+            self._labels_cache = (mrow['h'], labels, by_id)
+        return labels, by_id
+
+    def _asset_index(self, rows=None):
+        """一次性扫描 rows，建立按皮肤 ID / 主页插画 ID 索引的资源列表（按 id(rows) 缓存）。"""
+        rows = rows or self._rows()
+        with self._meta_cache_lock:
+            c = getattr(self, '_asset_idx_cache', None)
+            if c and c[0] is rows:
+                return c[1], c[2]
+        skin_by_id, home_by_id = {}, {}
+        for n in rows:
+            is_skin = bool(ASSET_ANY.search(n))
+            is_home = bool(HOME_ASSET.search(n)) and not n.startswith('sound/')
+            if not is_skin and not is_home:
+                continue
+            for m in TOKEN_NUM_RE.finditer(n):
+                sid = m.group(1)
+                if is_skin:
+                    skin_by_id.setdefault(sid, []).append(n)
+                if is_home:
+                    home_by_id.setdefault(sid, []).append(n)
+        with self._meta_cache_lock:
+            self._asset_idx_cache = (rows, skin_by_id, home_by_id)
+        return skin_by_id, home_by_id
+
     def _lsm(self, rows=None):
         """原始主数据里的 LeaderSkinMaster：{皮肤 ID: 行}（按主数据文件缓存）。"""
         rows = rows or self._rows()
         mrow = rows.get(MASTER_NAME)
         if not mrow:
             return {}
-        c = getattr(self, '_lsm_cache', None)
-        if c and c[0] == mrow['h']:
-            return c[1]
-        data = self._read_orig(mrow)
-        lsm = {str(r[0]): r for r in MasterMemory(data).table('LeaderSkinMaster')} if data else {}
-        self._lsm_cache = (mrow['h'], lsm)
+        with self._meta_cache_lock:
+            c = getattr(self, '_lsm_cache', None)
+            if c and c[0] == mrow['h']:
+                return c[1]
+        mm = self._master(rows)
+        lsm = {str(r[0]): r for r in mm.table('LeaderSkinMaster')} if mm else {}
+        with self._meta_cache_lock:
+            self._lsm_cache = (mrow['h'], lsm)
         return lsm
+
+    def _him_ids(self, rows=None):
+        """原始主数据里 HomeIllustrationMaster 的插画 ID 集合（按主数据文件缓存）。"""
+        rows = rows or self._rows()
+        mrow = rows.get(MASTER_NAME)
+        if not mrow:
+            return set()
+        with self._meta_cache_lock:
+            c = getattr(self, '_him_cache', None)
+            if c and c[0] == mrow['h']:
+                return c[1]
+        mm = self._master(rows)
+        him = {str(r[0]) for r in mm.table('HomeIllustrationMaster')} if mm else set()
+        with self._meta_cache_lock:
+            self._him_cache = (mrow['h'], him)
+        return him
+
+    def _home_source(self, rows, b, lsm=None, him_ids=None):
+        """解析主战者皮肤 b 对应的主页插画 ID（卡池主战者靠 LeaderSkinMaster[10]，初代回归靠 CLASSIC_RETURN_HOME）。
+        来源本身没有对应主页插画时返回 None。"""
+        b = str(b)
+        if HOME_PREFAB + b in rows:
+            return b
+        lsm = lsm if lsm is not None else self._lsm(rows)
+        him_ids = him_ids if him_ids is not None else self._him_ids(rows)
+        rb = lsm.get(b)
+        if rb and len(rb) > 10 and rb[10]:
+            c10 = str(rb[10])
+            if c10 in him_ids and HOME_PREFAB + c10 in rows:
+                return c10
+        cr = CLASSIC_RETURN_HOME.get(b)
+        if cr and cr in him_ids and HOME_PREFAB + cr in rows:
+            return cr
+        return None
 
     def logic_stale(self):
         """已应用的替换是旧版替换逻辑做的、而且新逻辑做出来会不一样（需要重新替换一次）：
         来源模型带进化时间轴/特效的组合一定要重做；其它组合只有主数据的改法变了，只比主数据。
         结果按状态缓存（界面会频繁查询）。"""
         applied = self.state.get('applied') or []
-        has_cards = self.state.get('card_art') or self.state.get('card_style') or self.state.get('card_faces')
+        has_cards = (self.state.get('card_art') or self.state.get('card_style')
+                     or self.state.get('card_faces') or self.state.get('frame_gold')
+                     or self.state.get('custom_cards') or self.state.get('foil_scenes'))
         if not (applied or has_cards) or self.state.get('logic') == APPLY_LOGIC:
             return False
         rows = self._rows()
@@ -868,12 +1095,20 @@ class SkinSwapper:
         try:
             swaps = swap_list(applied)
             deps = self._deps()
+            lsm = self._lsm(rows)
+            him_ids = self._him_ids(rows)
             if (self.state.get('logic') or 0) < IMAGE_LOGIC:
                 pass                       # 图片（卡面、立绘等）的写法变了，所有方案都要重做
             elif (self.state.get('logic') or 0) < MERGE_LOGIC and any(
                     wants(parts, 'model') and model_bound(rows, deps, b)[0]
                     and rep(f'Prefabs/LeaderSkin/class_{b}', b, a) in rows for a, b, parts in swaps):
                 pass                       # 模型带进化时间轴/特效的组合：旧版做法游戏加载不到，要重做
+            elif (self.state.get('logic') or 0) < 12 and any(
+                    parts not in (('home',), SLEEVE_PARTS) and wants(parts, 'home')
+                    and HOME_PREFAB + a in rows
+                    and (hb := self._home_source(rows, b, lsm, him_ids)) and hb != b
+                    for a, b, parts in swaps):
+                pass                       # 默认主战者换皮旧版漏换关联主页插画，要重做一次
             elif (mdata := self._read_orig(mrow)):
                 out, n, m = self._rewrite_master(mdata, swaps)
                 rec = self.state.get('files', {}).get(mrow['h'])
@@ -891,21 +1126,16 @@ class SkinSwapper:
     def catalogue(self):
         """全部主战者皮肤的信息（取原始资源，不受当前替换影响）。"""
         rows = self._rows()
-        mm = MasterMemory(self._read_master(rows))
-        labels = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        mm = self._master(rows)
+        if mm is None:
+            self._read_master(rows)
+        labels, lab_by_id = self._labels(rows)
         lsm = mm.table('LeaderSkinMaster')
-        ids = {str(r[0]) for r in lsm}
-        by_id = {}
-        for n in rows:
-            for m in re.finditer(r'(?<!\d)(\d{4,6})(?!\d)', n):
-                sid = m.group(1)
-                if sid in ids and is_skin_asset(n, sid):
-                    by_id.setdefault(sid, []).append(n)
-        label_keys = list(labels.keys())
+        by_id, _ = self._asset_index(rows)
         out = []
         for r in lsm:
             sid = str(r[0])
-            names = by_id.get(sid, [])
+            names = by_id.get(sid, ())
             cats, missing = {}, 0
             for n in names:
                 c = categorize(n)
@@ -913,7 +1143,7 @@ class SkinSwapper:
                 if not self._file_ok(rows[n]):
                     missing += 1
             pat = re.compile(LABEL_PATTERN.replace('{id}', re.escape(sid)))
-            n_labels = sum(1 for k in label_keys if pat.match(k))
+            n_labels = sum(1 for k in lab_by_id.get(sid, ()) if pat.match(k))
             model = rows.get(f'Prefabs/LeaderSkin/class_{sid}')
             cv = (labels.get(f'LSPT_C{sid}') or '').replace('声优：', '').strip()
             cls = int(r[3]) if isinstance(r[3], int) else 0
@@ -934,11 +1164,19 @@ class SkinSwapper:
         a, b = str(a), str(b)
         rows = self._rows()
         lsm = self._lsm(rows)
+        him_ids = self._him_ids(rows)
         ra, rb = lsm.get(a), lsm.get(b)
         frames = frame_native(ra, rb, None)
         bound, mb = model_bound(rows, self._deps(), b)
+        hb = self._home_source(rows, b, lsm, him_ids)
+        a_has_home = HOME_PREFAB + a in rows
+        mapped_home = bool(a_has_home and hb and hb != b)
         items = []
-        for nb in sorted(n for n in rows if is_skin_asset(n, b)):
+        replaced_a = set()
+        skin_by_id, home_by_id = self._asset_index(rows)
+        for nb in sorted(skin_by_id.get(b, ())):
+            if HOME_ASSET.search(nb) and (hb != b or not a_has_home):
+                continue
             na = rep(nb, b, a)
             cat = categorize(nb)
             if BASE_ID_ASSET.search(nb):
@@ -957,11 +1195,22 @@ class SkinSwapper:
                 status = 'target_missing'          # 目标没下载
             else:
                 status = 'replace'
+                replaced_a.add(na)
             # 并进模型的项目在原皮肤里不一定有同名资源，显示来源的名字
             items.append({'name': nb if status == 'merge' else na, 'from': nb, 'cat': cat, 'status': status})
-        keep = sorted(n for n in rows if is_skin_asset(n, a) and rep(n, a, b) not in rows)
-        mm = MasterMemory(self._read_master(rows))
-        labels = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        if mapped_home:
+            for nb in sorted(home_by_id.get(hb, ())):
+                na = rep(nb, hb, a)
+                if na not in rows:
+                    continue
+                status = ('missing' if not self._file_ok(rows[nb]) else
+                          'target_missing' if not self._file_ok(rows[na]) else 'replace')
+                if status == 'replace':
+                    replaced_a.add(na)
+                items.append({'name': na, 'from': nb, 'cat': 'home', 'status': status})
+        keep = sorted(n for n in skin_by_id.get(a, ()) if n not in replaced_a
+                      and rep(n, a, b) not in rows)
+        labels, lab_by_id = self._labels(rows)
         evolve = None
         if rb and len(rb) > 9:
             evolve = {'skinType': rb[6], 'deluxe': rb[6] == 1, 'base': str(rb[9] or rb[0]),
@@ -970,9 +1219,12 @@ class SkinSwapper:
                       # 换进化演出会连带换掉战斗边框和进化点插图
                       'evolveFrames': frame_native(ra, rb, ('evolve',)) or (is_special(ra) and not is_special(rb))}
         pat = re.compile(LABEL_PATTERN.replace('{id}', re.escape(b)))
-        subs = [{'key': rep(k, b, a), 'text': v} for k, v in labels.items() if pat.match(k) and not k.startswith(HOME_LABEL)]
-        homes = [{'name': rep(k, b, a), 'text': v, 'cat': 'home', 'status': 'replace'}
-                 for k, v in labels.items() if pat.match(k) and k.startswith(HOME_LABEL) and rep(k, b, a) in labels]
+        subs = [{'key': rep(k, b, a), 'text': labels[k]} for k in lab_by_id.get(b, ())
+                if pat.match(k) and not k.startswith(HOME_LABEL)]
+        h_pat = re.compile(LABEL_PATTERN.replace('{id}', re.escape(hb))) if hb else None
+        homes = ([{'name': rep(k, hb, a), 'text': labels[k], 'cat': 'home', 'status': 'replace'}
+                  for k in lab_by_id.get(hb, ()) if h_pat.match(k) and k.startswith(HOME_LABEL) and rep(k, hb, a) in labels]
+                 if h_pat else [])
         items += homes
         cats = []
         for key, label, _ in CATEGORIES:
@@ -987,6 +1239,7 @@ class SkinSwapper:
         good = ('replace', 'native', 'merge')
         ok = sum(1 for x in items if x['status'] in good)
         return {'target': a, 'source': b, 'categories': cats, 'total': ok + len(subs), 'evolve': evolve,
+                'homeUnavail': bool(a_has_home and not hb),
                 'missing': sum(1 for x in items if x['status'] not in good),
                 'keep': [{'name': n, 'cat': categorize(n)} for n in keep]}
 
@@ -1007,6 +1260,23 @@ class SkinSwapper:
         srcs = IMAGE_KINDS.get(kind)
         if not srcs:
             return None
+        if kind == 'sleeve' and sleeve1.is_classic(sid):
+            if not self.sleeve1:
+                return None
+            os.makedirs(cache_dir, exist_ok=True)
+            ext, fmt, opts = self._img_fmt()
+            out = os.path.join(cache_dir, f'sleeve_{sid}_{self.sleeve1.ident[:12]}.{ext}')
+            if not os.path.exists(out):
+                try:
+                    img = self.sleeve1.image(sid)
+                    img.thumbnail(srcs[0][1])
+                    tmp = out + f'.{threading.get_ident()}.tmp'
+                    img.save(tmp, fmt, **opts)
+                    os.replace(tmp, out)
+                except Exception as ex:
+                    self.last_image_error = f'sleeve/{sid}：{ex!r}'
+                    return None
+            return out
         rows = self._rows()
         for tpl, size in srcs:
             row = rows.get(tpl.format(id=sid))
@@ -1019,7 +1289,10 @@ class SkinSwapper:
                 return out
             try:
                 env = UnityPy.load(self._read_orig(row))
-                for obj in env.objects:
+                texs = [o for o in env.objects if o.type.name == 'Texture2D']
+                if kind == 'sleeve':
+                    texs.sort(key=lambda o: o.read().m_Name != f'sleeve_{sid}')
+                for obj in texs:
                     if obj.type.name == 'Texture2D':
                         img = obj.read().image.convert('RGBA')
                         if size:
@@ -1174,23 +1447,139 @@ class SkinSwapper:
         return hotfix_intl if self.is_intl() else hotfix
 
     # ------------------------------------------------------------ apply
-    @staticmethod
-    def _norm_swaps(swaps):
+    @classmethod
+    def _norm_swaps(cls, swaps):
         swaps = swap_list(swaps)
-        targets = [a for a, _, _ in swaps]
-        if len(set(targets)) != len(targets):
+        keys = [cls.group_of(a, parts) for a, _, parts in swaps]
+        if len(set(keys)) != len(keys):
             raise ValueError('同一个目标皮肤只能设置一个来源')
         return swaps
 
-    def apply(self, swaps, progress=None):
-        """swaps: [(目标A, 来源B)]。先还原旧改动，再按当前资源重新生成。"""
+    def apply(self, swaps, progress=None, only=None):
+        """swaps: [(目标A, 来源B)]。先还原旧改动，再按当前资源重新生成。
+        only：只替换这些组（{'skin:A', 'home:A', 'cards'}），其它组的文件原样不动（见 _apply_locked）。"""
         swaps = self._norm_swaps(swaps)
         self._wait_precompute(swaps, progress)
         with self._io_lock:
-            return self._apply_locked(swaps, progress)
+            return self._apply_locked(swaps, progress, set(only) if only is not None else None)
 
-    def _apply_locked(self, swaps, progress):
-        self.revert_all()
+    @staticmethod
+    def group_of(a, parts):
+        """一组替换的键：主页插画替换是 home:插画ID，其它（主战者换皮、一代主战者、借底子）是 skin:皮肤ID。"""
+        if parts == SLEEVE_PARTS:
+            return f'sleeve:{a}'
+        return f'home:{a}' if parts == ('home',) else f'skin:{a}'
+
+    def _guess_group(self, name, applied, classic_pairs):
+        """旧版记录里没写组：按资源名和当时的方案推断。认不出返回 None（只在全部替换时处理）。"""
+        if name == MASTER_NAME:
+            return 'master'
+        home = HOME_ASSET.search(name) is not None
+        homes = [a for a, _, parts in applied if parts == ('home',)]
+        skins = [a for a, _, parts in applied if parts != ('home',)] + [str(a) for a, _ in classic_pairs]
+        if home:
+            for a in homes:
+                if is_skin_asset(name, a):
+                    return f'home:{a}'
+        for a in skins:
+            if is_skin_asset(name, a):
+                return f'skin:{a}'
+        return None
+
+    def _revert_files(self, hs):
+        """把这些缓存文件原样拷回（被游戏更新过的不动）。返回拷回的个数。"""
+        n = 0
+        files = self.state.get('files', {})
+        for h in hs:
+            rec = files.get(h)
+            if not rec:
+                continue
+            p, bp = self._path(h), self._backup_path(h)
+            try:
+                cur = gamefs.FS.read(p) if gamefs.FS.getsize(p) >= 0 else None
+            except OSError:
+                cur = None
+            if cur is not None and sha1(cur) == rec['new'] and os.path.exists(bp):
+                gamefs.FS.copy_in(bp, p)
+                n += 1
+            if os.path.exists(bp):
+                os.remove(bp)
+            self._mirror_drop(h)
+            files.pop(h, None)
+        return n
+
+    def _apply_locked(self, swaps, progress, only=None):
+        prev = json.loads(json.dumps(self.state or {}))
+        keep = {}                       # 部分替换时没选中、原样保留的文件记录
+        saved = None                    # 部分替换时临时换掉的设置（结束后恢复）
+        if only is None:
+            self.revert_all()
+            eff = swaps
+            sel = swaps
+        else:
+            prev_applied = swap_list(prev.get('applied') or [])
+            prev_classic = [(str(a), str(c)) for a, c in prev.get('classic') or []]
+            # 没选中的组保持现在游戏里的样子，选中的组按新方案
+            eff = [x for x in prev_applied if self.group_of(x[0], x[2]) not in only] + \
+                  [x for x in swaps if self.group_of(x[0], x[2]) in only]
+            home_targets = {x[0] for x in eff if x[2] == ('home',)}
+            eff_clean = []
+            for a, b, parts in eff:
+                if parts not in (('home',), SLEEVE_PARTS) and a in home_targets and wants(parts, 'home'):
+                    keep_p = tuple(k for k in (parts or PART_KEYS) if k != 'home')
+                    if not keep_p:
+                        continue
+                    eff_clean.append((a, b, keep_p))
+                else:
+                    eff_clean.append((a, b, parts))
+            eff = eff_clean
+            sel = [x for x in eff if self.group_of(x[0], x[2]) in only]
+            saved = {k: getattr(self, k) for k in ('classic', 'card_art', 'card_style', 'card_quiet',
+                                                   'card_style_keepvoice', 'card_style_voice', 'card_faces',
+                                                   'custom_cards', 'foil_scenes')}
+            self.classic = [x for x in prev_classic if f'skin:{x[0]}' not in only] + \
+                           [(str(a), str(c)) for a, c in (saved['classic'] or []) if f'skin:{a}' in only]
+            prev_custom = norm_custom_cards(prev.get('custom_cards'))
+            eff_custom = {cid: v for cid, v in prev_custom.items() if f'customcard:{cid}' not in only}
+            eff_custom.update({cid: v for cid, v in norm_custom_cards(saved['custom_cards']).items()
+                               if f'customcard:{cid}' in only})
+            self.custom_cards = {cid: v for cid, v in eff_custom.items() if f'customcard:{cid}' in only}
+            self._eff_custom_cards = eff_custom
+            if 'cards' not in only:
+                self.card_art = [int(c) for c in prev.get('card_art') or []]
+                self.card_style = norm_styles(prev.get('card_style'))
+                self.card_quiet = [int(c) for c in prev.get('card_quiet') or []]
+                self.card_style_keepvoice = [int(c) for c in prev.get('card_style_keepvoice') or []]
+                self.card_style_voice = True
+                self.card_faces = norm_faces(prev.get('card_faces'))
+                self.foil_scenes = norm_foil_scenes(prev.get('foil_scenes'))
+            # 只还原选中组的文件 + 主数据（所有组共用，每次按完整方案重算）+ 游戏代码补丁
+            files = self.state.get('files', {})
+            drop = []
+            for h, rec in files.items():
+                g = rec.get('group') or self._guess_group(rec['name'], prev_applied, prev_classic)
+                if rec['name'] == MASTER_NAME or g in only:
+                    drop.append(h)
+                else:
+                    keep[h] = dict(rec, group=g) if g else dict(rec)
+            self._revert_files(drop)
+            if self.state.get('hotfix'):
+                self._code_patch().revert(self.state['hotfix'])
+                self.state['hotfix'] = {}
+            try:
+                hotfix.repair(self.data_dir)
+            except Exception:
+                pass
+            self._save_state()
+        try:
+            return self._apply_inner(swaps if only is None else eff, sel, progress, only, keep, prev)
+        finally:
+            if saved:
+                for k, v in saved.items():
+                    setattr(self, k, v)
+
+    def _apply_inner(self, swaps, sel, progress, only, keep, prev):
+        """swaps：完整生效的方案（主数据、代码补丁按它算）；sel：这次要重新生成文件的部分。"""
         if self.meta_status()['broken']:
             raise RuntimeError('游戏的资源索引现在处于被重置的状态，请先在顶部点“一键恢复”，再进行替换')
         self.backup_meta_if_healthy()
@@ -1198,9 +1587,19 @@ class SkinSwapper:
         os.makedirs(self.backup_dir, exist_ok=True)
         report = []
         stats = {'changed': 0, 'skipped': 0, 'failed': 0, 'too_big': 0, 'labels': 0, 'no_target': 0, 'native': 0}
-        user_targets = {a for a, _, parts in swaps if parts != ('home',)}
+        # 普通换皮包含主战者模型的目标，一代主战者整个让出来；只换了一部分（比如只换「对战立绘」用二代原生的开战立绘，
+        # 2026-12-01 用户：「让一代的巴巴洛丝兼容二代的巴巴洛丝的开战立绘」）时一代照常做，只跳过那几部分
+        user_targets = {a for a, _, parts in swaps if parts not in (('home',), SLEEVE_PARTS) and wants(parts, 'model')}
+        self._classic_yield = {}
+        for a, _, parts in swaps:
+            if parts and parts not in (('home',), SLEEVE_PARTS) and not wants(parts, 'model'):
+                self._classic_yield.setdefault(str(a), set()).update(p for p in parts if p != 'subtitle')
         donors = self._classic_donor_swaps(user_targets)
-        plan, results, total = self._compute(swaps + donors, rows, stats, progress)
+        sel_donors = donors if only is None else [d for d in donors if f'skin:{d[0]}' in only]
+        self._plan_groups = []
+        plan, results, total = self._compute(sel + sel_donors, rows, stats, progress)
+        plan_groups = getattr(self, '_plan_groups', [])
+        groups = {}                     # 哈希 → 组（写进状态记录，下次可以只替换某一组）
 
         # 借来的模型包（一代骨骼写在它上面）：{A: (底子 ID, 明文 或 None)}
         donor_models = {}
@@ -1217,9 +1616,38 @@ class SkinSwapper:
             if fitted is not None:
                 dst = rows[na]
                 files[dst['h']] = (na, xor_file(fitted, dst['e']))
+                if k < len(plan_groups):
+                    groups[dst['h']] = plan_groups[k]
+                else:
+                    parts = next((p for x, y, p in sel + sel_donors if x == a and y == b), None)
+                    groups[dst['h']] = self.group_of(a, parts)
         self._cache_prune()
-        classic_done = self._classic_files(rows, user_targets, files, stats, report, progress, total, donor_models)
-        for a, b, _ in donors:
+        frame_groups = {}
+        frame_slots = self._classic_frame_slots(rows, user_targets, swaps)
+        kept = []
+        if only is None:
+            classic_done = self._classic_files(rows, user_targets, files, stats, report, progress, total,
+                                               donor_models, frame_slots, frame_groups)
+        else:
+            all_classic = list(self.classic or [])
+            self.classic = [x for x in all_classic if f'skin:{x[0]}' in only]
+            before = set(files)
+            try:
+                classic_done = self._classic_files(rows, user_targets, files, stats, report, progress, total,
+                                                   donor_models, frame_slots, frame_groups)
+            finally:
+                self.classic = all_classic
+            kept = [x for x in (prev.get('classic') or []) if f'skin:{x[0]}' not in only]
+            classic_done = kept + list(classic_done)
+        for h, (na, _) in files.items():
+            if h not in groups:
+                if h in frame_groups:
+                    groups[h] = frame_groups[h]
+                else:
+                    a = next((str(x[0]) for x in classic_done if is_skin_asset(na, str(x[0]))), None)
+                    groups[h] = f'skin:{a}' if a else None
+        self._custom_card_files(rows, files, groups, stats, report, progress, total)
+        for a, b, _ in (donors if only is None else sel_donors):
             report.append(f'一代主战者：{self._skin_label(a)} 是特殊皮肤，模型借用了普通皮肤 {self._skin_label(b)} 的底子，'
                           f'进化和超进化改用通用效果')
 
@@ -1228,7 +1656,7 @@ class SkinSwapper:
         if mrow:
             mdata = self._read_orig(mrow)
             if mdata:
-                out, n_labels, n_evo = self._rewrite_master(mdata, swaps + donors, classic_done)
+                out, n_labels, n_evo = self._rewrite_master(mdata, swaps + donors, classic_done, donors, frame_slots)
                 if n_labels or n_evo:
                     fitted = fit_size('master', out, mrow['l'])
                     if fitted is None:
@@ -1245,6 +1673,12 @@ class SkinSwapper:
                                 report.append(f'卡面：其中 {len(self.quiet_effective())} 张关掉了入场立绘演出')
                         if self.card_style:
                             report.append(f'卡牌风格：{len(self.card_style)} 张卡换成了指定的风格')
+                        if self.names:
+                            report.append(f'卡牌改名：{len(self.names)} 张卡的卡名已改')
+                        if self.avatar and getattr(self, '_avatar_rows', 0):
+                            report.append(f'乐园小人：{getattr(self, "_avatar_rows", 0)} 处装扮显示成了别的模型')
+                        if self.frame_gold and getattr(self, '_gold_rows', 0):
+                            report.append('暗金卡框：已让有暗金框版本的卡显示官方暗金框（其它卡保持默认）')
                         if self.faces_effective():
                             report.append(f'卡面互换：{len(self.faces_effective())} 张卡显示成了别的卡的卡面')
                         for a, b in getattr(self, 'faces_skipped', []):
@@ -1258,19 +1692,45 @@ class SkinSwapper:
         try:
             card_code = self.uses_foil_code()
             home_voice = self.home_voice_map(swaps, rows)
-            if (card_code or home_voice) and MASTER_NAME in {n for n, _ in files.values()}:
+            gold_code = bool(self.frame_gold and getattr(self, '_gold_rows', 0))
+            foil_scenes = norm_foil_scenes(self.foil_scenes)
+            if foil_scenes and self.is_intl():
+                # 国际服还没有「普卡显示为闪卡」的补丁（界面上已灰掉），配置里带着国服的设置时直接忽略
+                self.log('普卡显示为闪卡：国际服暂不支持，这次没有生效')
+                foil_scenes = ()
+            has_master = MASTER_NAME in {n for n, _ in files.values()}
+            if ((card_code or home_voice or gold_code) and has_master) or foil_scenes:
                 # 卡面异画的人物动画按卡 ID 加载：改游戏代码让普通卡按主数据里的映射去找异画的动画；
-                # 主页插画的语音包按插画 ID 加载：同一张映射表，让没有语音的插画去加载来源插画的语音包
+                # 主页插画的语音包按插画 ID 加载：同一张映射表，让没有语音的插画去加载来源插画的语音包；
+                # 暗金卡框：战场上只按 StyleId 查表改成带 CardId 校验，阻止未装备风格的普通卡变暗金框；
+                # 普卡变闪卡：仅拦截指定场景的视觉展示与全金卡组牌堆特效，不动抽卡包与合成数据
                 patch = self._code_patch()
-                code_rec, bad = patch.apply(self.data_dir, card=card_code, home=bool(home_voice))
+                code_rec, bad, skipped = patch.apply(
+                    self.data_dir,
+                    card=bool(card_code and has_master),
+                    home=bool(home_voice and has_master),
+                    frame_gold=bool(gold_code and has_master),
+                    foil_scenes=foil_scenes,
+                )
                 for p, why in bad:
-                    report.append(f'游戏代码：认不出 {p}（{why}），这份没改，卡面异画人物或主页插画语音可能不生效')
+                    report.append(f'游戏代码：认不出 {p}（{why}），这份没改，卡面效果或主页语音可能不完整')
+                for p, ver, why in skipped:
+                    # 旧版本热更新副本（游戏按版本号只加载最新的那份），改不动不影响游戏，不当失败报给用户
+                    self.log(f'游戏代码：旧版本副本 {".".join(map(str, ver)) if ver else "?"} 当前游戏不会加载，'
+                             f'已跳过（{why}）')
                 if code_rec:
-                    report.append(f'游戏代码：已修改 {len(code_rec)} 份'
-                                  f'（{"让普通卡也加载异画的人物动画" if card_code else ""}'
-                                  f'{"；" if card_code and home_voice else ""}'
-                                  f'{"让没有语音的主页插画加载来源插画的语音" if home_voice else ""}）')
-                if home_voice:
+                    parts_desc = []
+                    if card_code and has_master:
+                        parts_desc.append('让普通卡也加载异画的人物动画')
+                    if home_voice and has_master:
+                        parts_desc.append('让没有语音的主页插画加载来源插画的语音')
+                    if gold_code and has_master:
+                        parts_desc.append('修复战场非暗金卡误变暗金边框')
+                    if foil_scenes:
+                        sc_txt = '、'.join(FOIL_SCENE_LABELS.get(s, s) for s in foil_scenes)
+                        parts_desc.append(f'普卡显示为官方闪卡（仅生效于：{sc_txt}，不影响抽卡包）')
+                    report.append(f'游戏代码：已修改 {len(code_rec)} 份（{"；".join(parts_desc)}）')
+                if home_voice and has_master:
                     report.append(f'主页插画：{len(home_voice)} 张原本没有语音（{"、".join(home_voice)}），'
                                   f'已改成直接播放来源插画的语音和台词')
             for h, (name, enc) in files.items():
@@ -1281,8 +1741,10 @@ class SkinSwapper:
                         with open(bp, 'rb') as fp:
                             self._mirror_put(h, fp.read())
                 gamefs.FS.write_atomic(p, enc)
-                written[h] = {'name': name, 'new': sha1(enc)}
+                written[h] = {'name': name, 'new': sha1(enc), 'group': 'master' if name == MASTER_NAME else groups.get(h)}
         finally:
+            fresh = [v for v in written.values() if v['name'] != MASTER_NAME]
+            written = dict(keep, **written)
             self.state = {'engine': 'inplace', 'files': written, 'applied': [swap_record(*s) for s in swaps],
                           'card_art': [int(c) for c in self.card_art] if MASTER_NAME in
                           {v['name'] for v in written.values()} else [],
@@ -1295,10 +1757,20 @@ class SkinSwapper:
                           'card_faces': self.faces_effective() if MASTER_NAME in
                           {v['name'] for v in written.values()} else [],
                           'hotfix': code_rec,
+                          'foil_scenes': foil_scenes if code_rec else [],
+                          'frame_gold': bool(self.frame_gold),
+                          'names': {str(k): str(v) for k, v in (self.names or {}).items()},
+                          'avatar': [list(x) for x in (self.avatar or [])]
+                          if MASTER_NAME in {v['name'] for v in written.values()} else [],
                           'classic': [list(x) for x in classic_done],
+                          'custom_cards': norm_custom_cards(
+                              getattr(self, '_eff_custom_cards', None) if only is not None else self.custom_cards),
+                          # 部分替换时没重做的一代主战者还是旧生成方式做的，版本号沿用之前的
+                          'classic_algo': (prev.get('classic_algo', '') if kept else classic.ALGO_VER) if classic_done else '',
+                          'sleeve1_algo': sleeve1.VER,
                           'logic': APPLY_LOGIC, 'time': time.time()}
             self._save_state()
-        stats['changed'] = sum(1 for v in written.values() if v['name'] != MASTER_NAME)
+        stats['changed'] = len(fresh)
         if stats['native']:
             report.append(f'豪华进化演出：直接使用来源皮肤的原生进化特效（{stats["native"]} 项）、进化音效和战斗边框')
         if stats.get('native_frame'):
@@ -1314,15 +1786,92 @@ class SkinSwapper:
 
     def _compute(self, swaps, rows, stats, progress=None, cancel=None):
         """生成每一项要写入的内容（不碰游戏文件，结果进缓存）。返回 (plan, {k: (明文, 日志, 统计)}, total)。"""
-        plan = []
+        plan, plan_groups = [], []
+        self._sleeve_fx = {}   # (目标卡背, c1_一代卡背) -> {一代贴图名: (二代贴图名, 是否借来当载体)}（_fit_item 用）
         merges = {}            # (A, 来源模型) -> [并进模型的来源依赖包]
         shares = {}            # (A, 来源包) -> [目标不会加载的来源共享依赖包]（原样并进去，CAB 名不改）
         lsm = self._lsm(rows)
+        him_ids = self._him_ids(rows)
         deps = self._deps()
+        skin_by_id, home_by_id = self._asset_index(rows)
+        mem_srcs, src_ids = {}, {}
         for a, b, parts in swaps:
+            grp = self.group_of(a, parts)
+            if str(b).startswith(thirdmod.MOD_PREFIX):
+                mf = thirdmod.load_mod(self.mods_dir, b)
+                if not mf:
+                    stats['no_target'] = stats.get('no_target', 0) + 1
+                    continue
+                assets = mf.get('assets') or {}
+                # 收集该 Mod 内按 orig_id 分组的资产，支持同一个包内多种来源编号资产各自映射到 a
+                for nb, rec in sorted(assets.items()):
+                    src_sid = str(rec.get('orig_id') or mf.get('orig_id') or '')
+                    if not src_sid:
+                        continue
+                    na = rep(nb, src_sid, a)
+                    if BASE_ID_ASSET.search(nb):
+                        continue
+                    if not wants(parts, categorize(nb)):
+                        if na in rows:
+                            stats['excluded'] = stats.get('excluded', 0) + 1
+                        continue
+                    if na not in rows:
+                        stats['no_target'] = stats.get('no_target', 0) + 1
+                        continue
+                    raw = thirdmod.read_mod_asset(self.mods_dir, b, rec)
+                    if raw is None:
+                        stats['skipped'] = stats.get('skipped', 0) + 1
+                        continue
+                    mem_srcs[(a, nb)] = raw
+                    src_ids[(a, nb)] = src_sid
+                    bound_m, mb_m = model_bound(rows, deps, src_sid)
+                    if nb in bound_m:
+                        if wants(parts, 'model') and rep(mb_m, src_sid, a) in rows:
+                            merges.setdefault((a, mb_m), []).append(nb)
+                            stats['merged'] = stats.get('merged', 0) + 1
+                        continue
+                    plan.append((a, b, nb, na))
+                    plan_groups.append(grp)
+                    shared = shared_deps(rows, deps, nb, na, src_sid)
+                    if shared:
+                        shares.setdefault((a, nb), []).extend(shared)
+                        stats['shared'] = stats.get('shared', 0) + len(shared)
+                continue
+            if parts == SLEEVE_PARTS:
+                # 卡背：整个材质包（主贴图、动态卡背的遮罩和特效设置）换成来源卡背的，包里的编号改成目标的；
+                # 来源引用、目标不会加载的共享特效贴图（Card/Common/Foil/…）并进来（2026-12-01 用户要求加卡背替换）
+                tid, fx_merge = b, []
+                if sleeve1.is_classic(b):
+                    # 一代卡背：借一个卡背材质包当底子（目标是静态的就用它自己），主贴图换成一代图案（见 _fit_item）；
+                    # 豪华卡背（有动态效果）借二代动态卡背当底子，用到的闪卡贴图包并进来，材质参数改成一代的
+                    if not self.sleeve1 or b[len(sleeve1.PREFIX):] not in self.sleeve1.items:
+                        stats['no_target'] = stats.get('no_target', 0) + 1
+                        continue
+                    fxd = self.sleeve1.fx(b)
+                    tid = self._sleeve_template(a, rows, anim=bool(fxd))
+                    if fxd:
+                        spec, fx_merge = self._sleeve_fx_plan(fxd, rows)
+                        self._sleeve_fx[(a, b)] = spec
+                nb, na = f'Sleeve/Materials/sleeve_{tid}_M', f'Sleeve/Materials/sleeve_{a}_M'
+                if nb in rows and na in rows:
+                    plan.append((a, b, nb, na))
+                    plan_groups.append(grp)
+                    shared = (shared_deps(rows, deps, nb, na, tid) if tid != a and not fx_merge else []) + fx_merge
+                    if shared:
+                        shares.setdefault((a, nb), []).extend(shared)
+                        stats['shared'] = stats.get('shared', 0) + len(shared)
+                else:
+                    stats['no_target'] = stats.get('no_target', 0) + 1
+                continue
             frames = frame_native(lsm.get(a), lsm.get(b), parts)
             bound, mb = model_bound(rows, deps, b)
-            for nb in sorted(n for n in rows if is_skin_asset(n, b)):
+            hb = None
+            a_has_home = HOME_PREFAB + a in rows
+            if parts != ('home',) and wants(parts, 'home') and a_has_home:
+                hb = self._home_source(rows, b, lsm, him_ids)
+            for nb in sorted(skin_by_id.get(b, ())):
+                if parts != ('home',) and HOME_ASSET.search(nb) and hb and hb != b:
+                    continue
                 na = rep(nb, b, a)
                 if BASE_ID_ASSET.search(nb):
                     if wants(parts, 'evolve'):
@@ -1347,12 +1896,26 @@ class SkinSwapper:
                     stats['no_target'] = stats.get('no_target', 0) + 1     # 原皮肤没有的来源资源，无法替换
                     continue
                 plan.append((a, b, nb, na))
+                plan_groups.append(grp)
                 shared = shared_deps(rows, deps, nb, na, b)
                 if shared:
                     # 来源包引用的共享包（网易做的主页插画把特效材质/贴图拆成了十几个小包），
                     # 游戏只按目标资源的依赖清单加载，目标没有的那些要并进来，否则材质丢失、画面出现紫色色块
                     shares.setdefault((a, nb), []).extend(shared)
                     stats['shared'] = stats.get('shared', 0) + len(shared)
+            if hb and hb != b:
+                for nb in sorted(home_by_id.get(hb, ())):
+                    na = rep(nb, hb, a)
+                    if na not in rows:
+                        stats['no_target'] = stats.get('no_target', 0) + 1
+                        continue
+                    plan.append((a, hb, nb, na))
+                    plan_groups.append(grp)
+                    shared = shared_deps(rows, deps, nb, na, hb)
+                    if shared:
+                        shares.setdefault((a, nb), []).extend(shared)
+                        stats['shared'] = stats.get('shared', 0) + len(shared)
+        self._plan_groups = plan_groups
         total = len(plan) + 1
 
         # 先全部读出来（来源和目标都按原始内容）
@@ -1367,7 +1930,9 @@ class SkinSwapper:
             _check(cancel)
             if progress:
                 progress(0, total, f'读取 {os.path.basename(nb)}')
-            data = self._read_orig(rows[nb])
+            data = mem_srcs.get((a, nb))
+            if data is None:
+                data = self._read_orig(rows[nb])
             srcs[(a, nb)] = data
             add_cabs(a, data)
         # 要并进模型的来源依赖包（改名规则和其它来源包一致，模型里对它们的引用才对得上）
@@ -1375,7 +1940,9 @@ class SkinSwapper:
         for (a, mb), names in merges.items():
             got = []
             for nb in names:
-                data = self._read_orig(rows[nb])
+                data = mem_srcs.get((a, nb))
+                if data is None and nb in rows:
+                    data = self._read_orig(rows[nb])
                 if not data or data[:7] != b'UnityFS':
                     stats['skipped'] = stats.get('skipped', 0) + 1
                     continue
@@ -1384,7 +1951,9 @@ class SkinSwapper:
             embeds[(a, mb)] = got
         for (a, nb), names in shares.items():
             for dn in names:
-                data = self._read_orig(rows[dn])
+                data = mem_srcs.get((a, dn))
+                if data is None and dn in rows:
+                    data = self._read_orig(rows[dn])
                 if data and data[:7] == b'UnityFS':
                     embeds.setdefault((a, nb), []).append((dn, data, True))
 
@@ -1402,22 +1971,38 @@ class SkinSwapper:
                     continue
                 emb = embeds.get((a, nb), [])
                 kv = nb.startswith(HOME_PREFAB) and self.home_voice_borrow(a, b, rows)
-                key = self._fit_key(a, b, nb, na, dst, data, cab_maps.get(a, {}), [e[1] for e in emb], kv)
+                b_eff = src_ids.get((a, nb), b)
+                key = self._fit_key(a, b_eff, nb, na, dst, data, cab_maps.get(a, {}), [e[1] for e in emb], kv)
                 hit = self._cache_get(key)
                 if hit is not None:
                     results[k] = hit
                     continue
-                args = (k, total, a, b, nb, na, data, dst, cab_maps, emb, progress, cancel, kv)
+                args = (k, total, a, b_eff, nb, na, data, dst, cab_maps, emb, progress, cancel, kv)
                 if data[:4] == b'CRID':
                     futures[k] = (key, video_pool.submit(self._fit_item, *args))
                 else:
                     todo.append((k, key, args))
-            for k, key, args in todo:
-                _check(cancel)
-                if progress:
-                    progress(k, total, plan[k][3])
-                results[k] = self._fit_item(*args)
-                self._cache_put(key, results[k])
+            item_workers = min(4, max(1, (os.cpu_count() or 2) // 2))
+            if len(todo) > 1 and item_workers > 1:
+                done_cnt = 0
+                with ThreadPoolExecutor(max_workers=item_workers) as item_pool:
+                    pending = {item_pool.submit(self._fit_item, *args): (k, key) for k, key, args in todo}
+                    for fut in as_completed(pending):
+                        _check(cancel)
+                        k, key = pending[fut]
+                        res = fut.result()
+                        results[k] = res
+                        self._cache_put(key, res)
+                        done_cnt += 1
+                        if progress:
+                            progress(min(done_cnt, max(0, total - 1)), total, plan[k][3])
+            else:
+                for k, key, args in todo:
+                    _check(cancel)
+                    if progress:
+                        progress(k, total, plan[k][3])
+                    results[k] = self._fit_item(*args)
+                    self._cache_put(key, results[k])
             for k, (key, fut) in futures.items():
                 if progress:
                     progress(len(plan) - 1, total, '等待视频编码完成…')
@@ -1512,7 +2097,7 @@ class SkinSwapper:
                                 fitted = fit_size('bundle', repaint_bundle(data_a, data, 0, s), dst['l'])
                                 if fitted is not None:
                                     notes.append(f'{short(na)}：分辨率降到 {round(s * 100)}% 以放进原文件（游戏里显示大小不变）')
-                                s *= 0.9
+                                s *= 0.95
                         for bits in (6, 5, 4, 3, 2):
                             if fitted is not None:
                                 break
@@ -1526,7 +2111,9 @@ class SkinSwapper:
                     fitted = fit_size('bundle', rewrite_bundle(data, b, a, cab_maps.get(a, {})), dst['l'])
                 elif fitted is None and not is_image:
                     cm = cab_maps.get(a, {})
-                    out = rewrite_bundle(data, b, a, cm, keep_voice)
+                    c1 = na.startswith('Sleeve/Materials/') and sleeve1.is_classic(b)
+                    tid = re.search(r'sleeve_(\d+)_M$', nb).group(1) if c1 else b
+                    out = rewrite_bundle(data, tid, a, cm, keep_voice)
                     if keep_voice:
                         notes.append(f'{short(na)}：原插画没有语音，台词保持来源插画的，游戏会直接加载来源插画的语音包')
                     own = [(e[0], e[1]) for e in emb if len(e) == 2]
@@ -1542,18 +2129,49 @@ class SkinSwapper:
                             notes.append(f'{short(na)}：来源引用的 {len(shared)} 个共享材质/特效包原皮肤不会加载，已并入')
                         except Exception as ex:
                             notes.append(f'{short(na)}：来源引用的共享材质包合并失败（{ex}），游戏里可能出现紫色色块')
+                    if c1:
+                        spec = (getattr(self, '_sleeve_fx', None) or {}).get((a, b))
+                        c1id = b[len(sleeve1.PREFIX):]
+                        if spec:
+                            texmap = {n: (wb, self.sleeve1.fx_texture(n) if carrier else None) for n, (wb, carrier) in spec.items()}
+                            out = sleeve1.apply_fx(out, a, tid, self.sleeve1.image(b), self.sleeve1.mask(b), self.sleeve1.fx(b), texmap)
+                            notes.append(f'{short(na)}：换成一代卡背 {c1id}（带动态效果，特效贴图 {len(spec)} 张）')
+                        else:
+                            out = sleeve1.paint(out, a, self.sleeve1.image(b), tid)
+                            notes.append(f'{short(na)}：画上一代卡背 {c1id} 的图案')
                     fitted = self._fit_bundle(out, dst['l'], na, notes, progress, k, total, cancel)
             elif data[:4] == b'AKPK':
                 data_a = self._read_orig(dst)
                 out, s = rewrite_pck(data, nb, na, b, a, data_a)
                 msg = f'语音/音效 {short(na)}：事件 {s["events"]}，识别 {s["mapped"]}'
-                fitted = fit_size('pck', out, dst['l'])
+                # 游戏会核对语音包的哈希：必须放进原文件大小（末尾留 8 字节伪造校验值），放不下就保留原皮肤的语音，
+                # 否则整个包被游戏弃用，连原来的台词都没声音
+                room = pck_room(dst['l'])
+                if room is not None and len(out) > room:
+                    # 比原文件大：把来源的 Vorbis 语音解码，降采样率重编成 ADPCM 放进去（音质略降，一句不删）
+                    # （2026-12-01 用户：「可以稍微压一点音质，一定要让语音替换成功」）
+                    small = None
+                    try:
+                        from . import wwvorbis
+                        if wwvorbis.available():
+                            small = classic.shrink_voice_pck(out, room)
+                    except Exception as ex:
+                        print(f'[语音] {na} 重编失败：{ex!r}', flush=True)
+                    if small:
+                        out, rate = small
+                        msg += f'；比原文件大，已重编成 ADPCM {rate} Hz 放进原文件（音质略降，台词一句不少）'
+                if room is None:
+                    fitted, why = None, '这个语音包的长度没法让游戏的校验通过'
+                elif len(out) > room:
+                    fitted, why = None, '比原文件大，压到最低音质也放不下'
+                else:
+                    fitted, why = forge_pck(out + b'\x00' * (dst['l'] - len(out)), len(out), dst)
                 if fitted is None:
-                    # 语音不删减：完整写入，比原文件大一些（游戏若重新下载覆盖，自动重新扫描会再替换回来）
-                    fitted = out
-                    add['grown'] = 1
-                    msg += f'；比原文件大 {(len(out) - dst["l"]) // 1024 + 1} KB，已完整写入（不删任何语音）'
+                    add['kept_voice'] = 1
+                    msg += f'；{why}，游戏会拒绝改过的包，这一项保留原皮肤的语音'
                 notes.append(msg)
+                if fitted is None:
+                    return None, notes, add
             elif data[:4] == b'CRID':
                 # CRI 视频：小了用 USM 自带的填充补齐，大了重新编码成 VP9，都精确等于原文件大小
                 cb = (lambda m: progress(k, total, f'{short(na)}：{m}')) if progress else None
@@ -1577,6 +2195,8 @@ class SkinSwapper:
         h = hashlib.sha1()
         for part in (FIT_CACHE_VER, a, b, nb, na, dst['h'], dst['l'], sorted(cab_map.items())):
             h.update(repr(part).encode('utf-8') + b'\0')
+        if sleeve1.is_classic(b) and self.sleeve1:
+            h.update((self.sleeve1.ident + sleeve1.VER).encode('utf-8') + b'\0')
         if keep_voice:
             h.update(b'keep_voice\0')
         h.update(hashlib.sha1(data).digest())
@@ -1675,37 +2295,152 @@ class SkinSwapper:
         out, seen = [], set(skip_targets)
         for a, cid in self.classic or []:
             a, cid = str(a), str(cid)
-            if a in seen or cid not in pk.leaders:
+            if a in seen or cid in classic.EXCLUDED_IDS or cid not in pk.leaders:
                 continue
             seen.add(a)
             out.append((a, cid))
         return out
 
-    def _classic_files(self, rows, skip_targets, files, stats, report, progress=None, total=1, donor_models=None):
+    def _classic_frame_slots(self, rows, skip_targets=(), swaps=None):
+        """一代主战者的重绘边框（data/classic_frames.zip：战斗边框、遮罩、进化点/超进化点框）放进哪个二代边框槽位 {A: 边框ID}。
+
+        只用目标皮肤**自己的**专属边框槽位：目标本身有专属边框（SkinType 1/2）、边框 ID 就是它自己，
+        而且没有别的皮肤指向这套边框 → 直接把它自己的边框图换成一代的，不影响任何别的皮肤。
+        普通皮肤（共用默认边框 100000）和边框借自别的皮肤的不换：
+        2026-12-03 以前给普通皮肤借用别的皮肤的边框槽位，游戏还拿这个 ID 拼入场立绘的资源名，
+        同一个槽位被几个主战者共用时立绘会串（用户反馈「被串到别的主战者了」），所以不再借。
+        2026-12-04 用户：「工具内置了一代主战者的边框文件，把它加入一代主战者的替换里面」。"""
+        if not classic._classic_frames_zip():
+            return {}
+        pairs = self._classic_pairs(skip_targets)
+        if not pairs:
+            return {}
+        ok_targets = self.classic_frame_targets(rows)
+        # 普通换皮里把它当来源、并且会用到来源边框的（选了战斗界面/进化，或整套）：那个皮肤会在主数据里指向这套边框，
+        # 也会显示一代边框 → 这种目标不换边框，保证不串
+        borrowed = set()
+        for item in (swaps if swaps is not None else (getattr(self, 'plan', None) or [])):
+            if isinstance(item, dict):
+                x, y, parts = str(item.get('target', '')), str(item.get('source', '')), item.get('parts')
+            else:
+                x, y, parts = str(item[0]), str(item[1]), item[2]
+            if x != y and (parts is None or any(wants(parts, k) for k in FRAME_PARTS + ('evolve',))):
+                borrowed.add(y)
+        return {a: str(a) for a, _cid in pairs if str(a) in ok_targets and str(a) not in borrowed}
+
+    def classic_frame_targets(self, rows=None):
+        """能挂一代重绘边框的二代皮肤：有专属边框（SkinType 1/2）、边框 ID 就是自己（BaseSkinId 为 0 或等于自己）、
+        没有别的皮肤指向这套边框，并且边框、遮罩、进化点框都已下载。换的只是它自己的边框，不会串到别的皮肤。"""
+        if not classic._classic_frames_zip():
+            return set()
+        rows = rows or self._rows()
+        lsm = self._lsm()
+
+        def slot_ok(fid):
+            need = (rows.get(f'UI/LeaderSkinFrame/utx_base_btl_leader_{fid}'),
+                    rows.get(f'Battle/Textures/LeaderSkin/Mask/utx_encampment_mask_{fid}'),
+                    rows.get(f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_active'))
+            return all(r is not None and self._file_ok(r) for r in need)
+        users = {}                                  # 边框 ID → 用这套边框的皮肤
+        for sid, r in lsm.items():
+            if is_special(r):
+                users.setdefault(str(r[9] or sid), set()).add(str(sid))
+        out = set()
+        for sid, r in lsm.items():
+            sid = str(sid)
+            if is_special(r) and str(r[9] or sid) == sid and users.get(sid, set()) <= {sid} and slot_ok(sid):
+                out.add(sid)
+        return out
+
+    def _classic_files(self, rows, skip_targets, files, stats, report, progress=None, total=1,
+                       donor_models=None, frame_slots=None, frame_groups=None):
         """生成一代主战者要写进各目标皮肤的文件，放进 files（{哈希: (资源名, 加密后的内容)}）。返回实际做了的 [(A, 一代 ID)]。
         donor_models：特殊皮肤借来的模型包 {A: (底子 ID, 明文)}，战斗模型写在它上面（见 _classic_donor_swaps）。"""
         pk = self.classic_pack
         donor_models = donor_models or {}
+        frame_slots = frame_slots or {}
+        lsm = self._lsm()
+        # 借用 Type=2 边框槽位时，顺便把通用普通战损背景图（100000_bg）拷过去以免露出原槽位联动背景
+        bg100k = None
+        bg100k_row = rows.get('UI/BattleLeaderSkinBG/utx_base_btl_leader_100000_bg')
+        if bg100k_row is not None and self._file_ok(bg100k_row):
+            try:
+                import UnityPy
+                raw_bg = self._read_orig(bg100k_row)
+                if raw_bg:
+                    env_bg = UnityPy.load(raw_bg)
+                    for ob in env_bg.objects:
+                        if ob.type.name == 'Texture2D':
+                            bg100k = ob.read().image.convert('RGBA')
+                            break
+            except Exception:
+                bg100k = None
         done = []
         for a, cid in self._classic_pairs(skip_targets):
             L = pk.leaders[cid]
             head = (L.get('frame') or {}).get('head')
             nm = classic.leader_name(L)
             names = sorted(n for n in rows if is_skin_asset(n, a))
+            fid = frame_slots.get(a)
+            if fid:
+                extra = []
+                for fn in (f'UI/LeaderSkinFrame/utx_base_btl_leader_{fid}',
+                           f'UI/LeaderSkinFrame/utx_base_btl_leader_{fid}_nm',
+                           f'Battle/Textures/LeaderSkin/Mask/utx_encampment_mask_{fid}',
+                           f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_active',
+                           f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_active_nm',
+                           f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_disable',
+                           f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_disable_nm',
+                           f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_super_active',
+                           f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_super_active_nm',
+                           f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_super_disable',
+                           f'UI/LeaderSkinFrame/utx_base_btl_evo_frame_{fid}_super_disable_nm'):
+                    if fn in rows and fn not in names:
+                        extra.append(fn)
+                if fid:
+                    # 借来的边框槽位 ID，游戏也拿它拼「对战开场/入场立绘」资源名（vs_<ID>_left），
+                    # 不一起替换的话，玩家看到的会是该槽位原主战者的立绘（2026-12-03 用户：「被串到别的主战者了」）
+                    for fn in (f'Prefabs/LeaderSkin/vs_{fid}',
+                               f'Battle/Textures/LeaderSkinVs/vs_{fid}_left',
+                               f'Battle/Textures/LeaderSkinVsLow/vs_{fid}_left_low',
+                               f'UI/LeaderSkinHologram/utx_base_leaderskin_thumbnail_{fid}',
+                               f'UI/LeaderSkinThumbnail/utx_base_leaderskin_thumbnail_{fid}'):
+                        if fn in rows and fn not in names:
+                            extra.append(fn)
+                if fid != '100000' and not is_special(lsm.get(a)) and bg100k is not None:
+                    bgn = f'UI/BattleLeaderSkinBG/utx_base_btl_leader_{fid}_bg'
+                    if bgn in rows and bgn not in names:
+                        extra.append(bgn)
+                names = names + extra
             wrote = 0
+            yielded = (getattr(self, '_classic_yield', None) or {}).get(a)
+            if yielded:
+                lab = {k: v for k, v, _ in CATEGORIES}
+                report.append(f'一代 {nm}：{"、".join(lab.get(k, k) for k in sorted(yielded))}用普通换皮里设的来源皮肤，一代不替换这几部分')
             for na in names:
                 dst = rows[na]
                 kind = None
+                mk_override = None
                 if na == f'Prefabs/LeaderSkin/class_{a}':
                     kind = 'class'
-                elif na == f'Prefabs/LeaderSkin/vs_{a}':
+                elif na == f'Prefabs/LeaderSkin/vs_{a}' or (fid and na == f'Prefabs/LeaderSkin/vs_{fid}'):
                     kind = 'vs'
                 elif re.search(rf'/dx_btl_{a}\.pck$', na):
                     kind = 'voice'
+                elif fid and na == f'UI/BattleLeaderSkinBG/utx_base_btl_leader_{fid}_bg' and bg100k is not None:
+                    kind = 'image'
+                    mk_override = lambda tex, w, h, _bg=bg100k: _bg.resize((w, h))
+                elif fid and na.startswith(('UI/LeaderSkinFrame/', 'Battle/Textures/LeaderSkin/Mask/')):
+                    mk_f = classic.frame_image_for(na, cid)
+                    if mk_f:
+                        kind = 'image'
+                        mk_override = mk_f
                 elif na.startswith(IMAGE_PREFIXES) and classic.image_for(na, L, pk):
                     kind = 'image'
                 if not kind:
                     continue
+                if categorize(na) in (getattr(self, '_classic_yield', None) or {}).get(a, ()):
+                    continue                     # 这部分用户另外设了普通换皮（比如开战立绘用二代原生的）
                 if not self._file_ok(dst):
                     report.append(f'一代 {nm}：{short(na)} 没下载，跳过')
                     stats['skipped'] = stats.get('skipped', 0) + 1
@@ -1722,38 +2457,61 @@ class SkinSwapper:
                                               dst['h'], str(dst['l']), donor, sha1(base) if base else '']).encode()).hexdigest()
                 hit = self._cache_get(key)
                 if hit is None:
-                    notes = []
-                    try:
-                        data_a = base if base else self._read_orig(dst)
-                        if data_a is None:
-                            raise RuntimeError('读不到原文件')
-                        if kind in ('class', 'vs'):
-                            out = classic.rewrite_spine_bundle(data_a, kind, L, pk, head)
-                            fitted = self._fit_bundle(out, dst['l'], na, notes, None, 0, 1)
-                        elif kind == 'image':
-                            # 放不进原文件时逐级退让：先降分辨率（显示大小不变），再降颜色精度
-                            fitted = None
-                            mk = classic.image_for(na, L, pk)
-                            for sc, bits in ((1, 0), (0.9, 0), (0.8, 0), (0.7, 0), (0.6, 0), (0.5, 0),
-                                             (1, 6), (1, 5), (1, 4), (0.7, 4), (0.5, 3)):
-                                out = classic.paint_bundle(data_a, mk, bits, sc)
-                                if out is None:
-                                    break
-                                fitted = fit_size('bundle', out, dst['l'])
+                    # 读一代数据包偶尔会读坏（2026-11-30 用户替换时模型/语音报解压错误、图片全部生成失败，事后重读又正常）：
+                    # 失败或图片没生成出来时，重新打开数据包再试一次；还失败就把完整报错写进日志
+                    for attempt in (0, 1):
+                        notes = []
+                        try:
+                            data_a = base if base else self._read_orig(dst)
+                            if data_a is None:
+                                raise RuntimeError('读不到原文件')
+                            if kind in ('class', 'vs'):
+                                out = classic.rewrite_spine_bundle(data_a, kind, L, pk, head, budget=dst['l'])
+                                fitted = self._fit_bundle(out, dst['l'], na, notes, None, 0, 1)
+                            elif kind == 'image':
+                                # 放不进原文件时逐级退让：先降分辨率（显示大小不变），再降颜色精度
+                                fitted, img_fail = None, False
+                                mk = mk_override or classic.image_for(na, L, pk)
+                                for sc, bits in ((1, 0), (0.95, 0), (0.9, 0), (0.85, 0), (0.8, 0), (0.7, 0), (0.6, 0), (0.5, 0),
+                                                 (1, 6), (1, 5), (1, 4), (0.7, 4), (0.5, 3)):
+                                    out = classic.paint_bundle(data_a, mk, bits, sc)
+                                    if out is None:
+                                        img_fail = True          # 图片没画出来（不是放不下）
+                                        break
+                                    fitted = fit_size('bundle', out, dst['l'])
+                                    if fitted is not None:
+                                        if sc < 1 or bits:
+                                            notes.append(f'{short(na)}：' + '、'.join(
+                                                ([f'分辨率降到 {round(sc * 100)}%（显示大小不变）'] if sc < 1 else [])
+                                                + ([f'颜色精度降到每通道 {bits} 位'] if bits else [])) + '，以放进原文件')
+                                        break
+                            else:
+                                # 必须放进原文件大小（游戏按索引里登记的大小读，变大的语音包整包无声）；放不下保留原语音
+                                # 末尾留 8 字节伪造校验值（游戏会核对语音包的哈希）
+                                room = pck_room(dst['l'])
+                                out = classic.rewrite_voice_pck(data_a, a, L, pk, log=notes.append, limit=room) if room else None
+                                if room is None:
+                                    notes.append('语音：这个皮肤的语音包长度没法让游戏的校验通过，保留了二代原语音')
+                                fitted = fit_size('pck', out, dst['l']) if out else None
                                 if fitted is not None:
-                                    if sc < 1 or bits:
-                                        notes.append(f'{short(na)}：' + '、'.join(
-                                            ([f'分辨率降到 {round(sc * 100)}%（显示大小不变）'] if sc < 1 else [])
-                                            + ([f'颜色精度降到每通道 {bits} 位'] if bits else [])) + '，以放进原文件')
+                                    fitted, why = forge_pck(fitted, len(out), dst)
+                                    if fitted is None:
+                                        notes.append(f'语音：{why}，保留了二代原语音')
+                            # 语音放不下时 rewrite_voice_pck 已写明原因（保留原语音），不再算“放不进原文件”
+                            hit = (fitted, notes, {'kept': 1} if kind == 'voice' and fitted is None else {})
+                            if attempt == 0 and kind == 'image' and fitted is None and img_fail:
+                                raise RuntimeError('图片没有生成出来')
+                            break
+                        except Exception as ex:
+                            import traceback
+                            print(f'[一代主战者] {na} 第 {attempt + 1} 次生成失败：\n' + traceback.format_exc(), flush=True)
+                            hit = (None, notes + [f'失败：{na}：{ex}'], {'failed': 1})
+                            if attempt == 0:
+                                try:
+                                    pk = self.classic_pack = classic.Pack(pk.path)      # 换一个新的文件句柄重读
+                                    L = pk.leaders[cid]
+                                except Exception:
                                     break
-                        else:
-                            # 必须放进原文件大小（游戏按索引里登记的大小读，变大的语音包整包无声）；放不下保留原语音
-                            out = classic.rewrite_voice_pck(data_a, a, L, pk, log=notes.append, limit=dst['l'])
-                            fitted = fit_size('pck', out, dst['l']) if out else None
-                        # 语音放不下时 rewrite_voice_pck 已写明原因（保留原语音），不再算“放不进原文件”
-                        hit = (fitted, notes, {'kept': 1} if kind == 'voice' and fitted is None else {})
-                    except Exception as ex:
-                        hit = (None, notes + [f'失败：{na}：{ex}'], {'failed': 1})
                     self._cache_put(key, hit)
                 fitted, notes, add = hit
                 report.extend(f'一代 {nm}：{x}' for x in notes)
@@ -1765,6 +2523,8 @@ class SkinSwapper:
                         stats['too_big'] = stats.get('too_big', 0) + 1
                     continue
                 files[dst['h']] = (na, xor_file(fitted, dst['e']))
+                if frame_groups is not None and not is_skin_asset(na, a):
+                    frame_groups[dst['h']] = f'skin:{a}'
                 wrote += 1
             if wrote:
                 done.append((a, cid))
@@ -1772,6 +2532,13 @@ class SkinSwapper:
         return done
 
     def _skin_label(self, sid):
+        # 优先用皮肤列表里的中文名：主数据 LeaderSkinMaster 的名字列国服是日文（歪原火織），国际服是序号（3）
+        try:
+            c = next((x for x in self.catalogue() if str(x.get('id')) == str(sid)), None)
+            if c and c.get('name'):
+                return f'{c["name"]}({sid})'
+        except Exception:
+            pass
         try:
             lsm = self._lsm()
             r = lsm.get(str(sid))
@@ -1813,41 +2580,216 @@ class SkinSwapper:
                 put(f'ET_{lab}_{a}_ENG', t.get('eng') or t.get('jpn') or '')
         return n
 
-    def _rewrite_master(self, mdata, swaps, classic_done=()):
+    # 乐园（3D 小人）可替换的部位槽位：槽位键、界面标签、对应的 master 表
+    AVATAR_SLOTS = (
+        ('head', '发型', 'AvatarPartsHead'),
+        ('tops', '上衣', 'AvatarPartsTops'),
+        ('bottoms', '下装', 'AvatarPartsBottoms'),
+        ('shoes', '鞋子', 'AvatarPartsShoes'),
+        ('costume', '套装', 'AvatarPartsCostume'),
+        ('socks', '袜子', 'AvatarPartsSocks'),
+        ('glasses', '眼镜', 'AvatarPartsGlasses'),
+    )
+
+    # 变身套装（AvatarPartsCostume）每行：[0]套装 ID [1]模型名 [2]默认配色 [3]可选配色 [4][语音, 动作组]
+    # [5]图标 [6]性别骨架（1 男 2 女） [7]体型（1 S 2 M 3 L） [8]排序 [9]其它。
+    # 「A 显示成 B」：A 这一行除了自己的 ID、图标、排序，其余都换成 B 的——只换模型名的话，A 的配色序号在 B 里
+    # 可能没有（芙莉莲系列只有 1 种配色），男女骨架、体型也对不上，会加载失败或动作错乱。
+    COSTUME_COPY = (1, 2, 3, 4, 6, 7)
+
+    def _costume_rows(self, mm):
+        return [r for r in mm.table('AvatarPartsCostume') if len(r) > 7 and isinstance(r[1], str)]
+
+    def _costume_key(self, rows, v):
+        """配置里的套装：套装 ID（新）或模型名（旧版配置）→ 套装 ID。"""
+        v = str(v)
+        for r in rows:
+            if str(r[0]) == v or r[1] == v:
+                return str(r[0])
+        return None
+
+    def _rewrite_costumes(self, mm):
+        if 'AvatarPartsCostume' not in mm.header:
+            return 0
+        rows = self._costume_rows(mm)
+        orig = {str(r[0]): list(r) for r in rows}
+        want = {}
+        for slot, src, dst in self.avatar or []:
+            if str(slot) != 'costume':
+                continue
+            a, b = self._costume_key(rows, src), self._costume_key(rows, dst)
+            if a and b and a != b:
+                want[a] = b
+                na, nb = (len(orig[k][3]) if isinstance(orig[k][3], list) else 1 for k in (a, b))
+                if nb < na:
+                    # 游戏按「模型名 + 正在穿的配色编号」找贴图包（p2_<模型>_00N_packages）。要显示成的套装配色少，
+                    # 穿着第 nb+1 种以后的配色就找不到贴图，小人全白（2026-12-04 用户：c_zoe01 5 色 → c_fr01 1 色）。
+                    self.log(f'乐园小人：{orig[a][1]} 有 {na} 种配色，换成的 {orig[b][1]} 只有 {nb} 种。'
+                             f'游戏里穿的如果是第 {nb + 1} 种及以后的配色，小人会因为找不到贴图显示成全白——'
+                             f'请在乐园的衣柜里把这套的配色换成前 {nb} 种')     # core 的 log 只收一个参数
+        if not want:
+            return 0
+        out, n = [], 0
+        for r in mm.table('AvatarPartsCostume'):
+            b = want.get(str(r[0])) if r else None
+            if b:
+                nr = list(r)
+                for i in self.COSTUME_COPY:
+                    nr[i] = orig[b][i]
+                out.append(nr)
+                n += 1
+            else:
+                out.append(r)
+        mm.set_table('AvatarPartsCostume', out)
+        return n
+
+    def avatar_costumes(self):
+        """乐园小人的全部变身套装：[{id, model, name, hidden, colors}]，名字取游戏内文字（MetaverseItemNameText_<ID>）。"""
+        rows_idx = self._rows()
+        mm = self._master(rows_idx)
+        if not mm or 'AvatarPartsCostume' not in mm.header:
+            return []
+        lab, _ = self._labels(rows_idx)
+        pm = {r[0]: r for r in mm.table('AvatarPartsMaster')} if 'AvatarPartsMaster' in mm.header else {}
+        out = []
+        for r in self._costume_rows(mm):
+            key = (pm.get(r[0]) or [None, None, f'MetaverseItemNameText_{r[0]}'])[2]
+            name = str(lab.get(key) or lab.get(f'MetaverseItemNameText_{r[0]}') or '').strip()
+            hidden = not name
+            out.append({'id': str(r[0]), 'model': r[1], 'name': name or f'未上架套装（{r[1]}）', 'hidden': hidden,
+                        'colors': len(r[3]) if isinstance(r[3], list) else 1})
+        out.sort(key=lambda x: (x['hidden'], int(x['id'])))
+        return out
+
+    def _rewrite_master(self, mdata, swaps, classic_done=(), donors=(), frame_slots=None):
         mm = MasterMemory(mdata)
         lab = mm.table('MasterTextLabel')
         d = {r[0]: r for r in lab}
         n = self._classic_labels(d, classic_done)
+        rows_idx = self._rows()
+        lsm_raw = mm.table('LeaderSkinMaster')
+        by_lsm = {str(r[0]): r for r in lsm_raw}
+        him_ids = ({str(r[0]) for r in mm.table('HomeIllustrationMaster')}
+                   if 'HomeIllustrationMaster' in mm.header else set())
+
+        def home_src(b, parts):
+            if parts == ('home',):
+                return b
+            return self._home_source(rows_idx, b, by_lsm, him_ids) or b
+
         for a, b, parts in swaps:
+            if parts == SLEEVE_PARTS or str(b).startswith(thirdmod.MOD_PREFIX):
+                continue
             want_sub, want_home = wants(parts, 'subtitle'), wants(parts, 'home')
             if not want_sub and not want_home:
                 continue
-            pat = re.compile(LABEL_PATTERN.replace('{id}', re.escape(b)))
-            for key, r in list(d.items()):
-                if pat.match(key):
-                    if not (want_home if key.startswith(HOME_LABEL) else want_sub):
-                        continue                  # 主页台词跟着「主页插画」走，其它字幕跟着「字幕与名字」
-                    ka = rep(key, b, a)
-                    if ka not in d:
-                        continue                  # 只替换已有标签，不新增
-                    nr = list(d[ka])
-                    nr[1] = r[1]
-                    d[ka] = nr
-                    n += 1
+            if want_sub:
+                pat = re.compile(LABEL_PATTERN.replace('{id}', re.escape(b)))
+                for key, r in list(d.items()):
+                    if pat.match(key) and not key.startswith(HOME_LABEL):
+                        ka = rep(key, b, a)
+                        if ka not in d:
+                            continue
+                        nr = list(d[ka])
+                        nr[1] = r[1]
+                        d[ka] = nr
+                        n += 1
+            if want_home:
+                hb = home_src(b, parts)
+                hpat = re.compile(LABEL_PATTERN.replace('{id}', re.escape(hb)))
+                for key, r in list(d.items()):
+                    if hpat.match(key) and key.startswith(HOME_LABEL):
+                        ka = rep(key, hb, a)
+                        if ka not in d:
+                            continue
+                        nr = list(d[ka])
+                        nr[1] = r[1]
+                        d[ka] = nr
+                        n += 1
+        # 卡牌改名：游戏显示卡名读的是 MasterTextLabel['CN_<基础卡ID>']（同一基础卡的普通/闪/异画共用）
+        for cid, new_name in (self.names or {}).items():
+            key = f'CN_{cid}'
+            if key in d and str(d[key][1]) != str(new_name):
+                nr = list(d[key])
+                nr[1] = str(new_name)
+                d[key] = nr
+                n += 1
         if n:
             newlab = [d[k] for k in sorted(d, key=lambda s: s.encode('utf-16-be'))]
             mm.set_table('MasterTextLabel', newlab, high=True)
+
+        # 暗金卡框：只给「官方有暗金框版本」的卡把 FrameId 改成 101，其它卡保持默认银色框
+        # 国际服没有战场卡框的修复补丁（GameAssembly.dll 里还没找到对应代码），开了会让战场上所有没装备风格的卡都变暗金，
+        # 所以国际服先不生效（界面上灰掉并说明）
+        n_gold = darkframe.apply_to_master(mm) if self.frame_gold and not self.is_intl() else 0
+        if self.frame_gold and self.is_intl():
+            self.log('暗金卡框：国际服暂不支持（缺少战场卡框修复，开了会让战场上所有卡都变暗金），这次没有生效')
+        # 乐园小人：把装扮部件的模型名换成另一个已有模型（骨架/动作共用 p1，换名即可）
+        n_av = 0
+        if self.avatar:
+            tabs = {s[0]: s[2] for s in self.AVATAR_SLOTS}
+            n_av += self._rewrite_costumes(mm)
+            for slot, src, dst in self.avatar:
+                if str(slot) == 'costume':
+                    continue                      # 变身套装按整行换，见 _rewrite_costumes
+                tname = tabs.get(str(slot))
+                if not tname or tname not in mm.header or not src or src == dst:
+                    continue
+                hit = 0
+                out = []
+                for r in mm.table(tname):
+                    if len(r) > 1 and isinstance(r[1], str) and r[1] == str(src):
+                        nr = list(r)
+                        nr[1] = str(dst)
+                        out.append(nr)
+                        hit += 1
+                    else:
+                        out.append(r)
+                if hit:
+                    mm.set_table(tname, out)
+                    n_av += hit
+        self._avatar_rows = n_av
+        self._gold_rows = n_gold
 
         # LeaderSkinMaster：[0]=ID [6]=SkinType [9]=BaseSkinId（进化特效/音效/战斗边框/进化点框按它加载）
         lsm = mm.table('LeaderSkinMaster')
         by = {str(r[0]): r for r in lsm}
         n_evo = 0
+        donor_set = {(str(a), str(b)) for a, b, _ in donors}
+        frame_slots = frame_slots or {}
+        yield_map = getattr(self, '_classic_yield', None) or {}
+        user_framed = {str(a) for a, b, parts in swaps
+                       if (str(a), str(b)) not in donor_set and not str(b).startswith(thirdmod.MOD_PREFIX)
+                       and any(wants(parts, k) for k in FRAME_PARTS + ('evolve',))}
         for a, b, parts in swaps:
+            if str(b).startswith(thirdmod.MOD_PREFIX):
+                continue
             ra = by.get(a)
-            want = frame_target(ra, by.get(b), parts)
+            if (a, b) in donor_set:
+                # 一代主战者借普通皮肤的模型当底子：进化用通用效果（不能用 Type=1 的豪华演出），
+                # 仅当挂了一代重绘边框时设为 FRAME_TYPE_ONLY=2 并指向边框槽位。
+                fid = frame_slots.get(str(a))
+                if fid and fid != '100000' and str(a) not in user_framed and 'battle_ui' not in yield_map.get(str(a), ()):
+                    want = (FRAME_TYPE_ONLY, int(fid) if str(fid) != str(a) else 0) if ra and len(ra) >= 10 else None
+                else:
+                    want = (0, 0) if ra and len(ra) >= 10 else None
+            else:
+                want = frame_target(ra, by.get(b), parts)
             if want and (ra[6], ra[9]) != want:
                 ra[6], ra[9] = want
                 n_evo += 1
+        # 普通二代皮肤挂上一代主战者时：通过 Type=2 指向分到的边框槽位，互不冲突
+        for a, _ in classic_done:
+            sa = str(a)
+            if sa in user_framed or 'battle_ui' in yield_map.get(sa, ()):
+                continue
+            ra = by.get(sa)
+            fid = frame_slots.get(sa)
+            if ra and len(ra) >= 10 and fid and fid != '100000' and not is_special(ra):
+                want = (FRAME_TYPE_ONLY, int(fid))
+                if (ra[6], ra[9]) != want:
+                    ra[6], ra[9] = want
+                    n_evo += 1
         if n_evo:
             mm.set_table('LeaderSkinMaster', lsm, high=True)
 
@@ -1860,9 +2802,10 @@ class SkinSwapper:
             by = {str(r[0]): r for r in rows}
             changed = False
             for a, b, parts in swaps:
-                if not wants(parts, part):
+                if parts == SLEEVE_PARTS or str(b).startswith(thirdmod.MOD_PREFIX) or not wants(parts, part):
                     continue                  # 摆放参数跟着对应的立绘走：不换那张图就保持原样
-                rb = by.get(b)
+                sb = home_src(b, parts) if part == 'home' else b
+                rb = by.get(sb)
                 if rb is not None:
                     new = list(rb)
                     new[0] = int(a)
@@ -1880,9 +2823,9 @@ class SkinSwapper:
         n_style = self._rewrite_card_styles(mm)     # 先换风格，同一张卡也选了动态异画时以异画为准
         n_card = self._rewrite_cards(mm)
         n_hv = self._rewrite_home_voice(mm, swaps)
-        if not n and not n_evo and not n_tf and not n_card and not n_style and not n_face and not n_hv:
+        if not n and not n_evo and not n_tf and not n_card and not n_style and not n_face and not n_hv and not n_gold:
             return mdata, 0, 0
-        return mm.build(), n, n_evo + n_tf + n_card + n_style + n_face + n_hv
+        return mm.build(), n, n_evo + n_tf + n_card + n_style + n_face + n_hv + n_gold
 
     # ------------------------------------------------------------ 主页插画语音
     # 游戏按“装备的插画 ID”加载语音包 dx_home_{ID}，台词名则来自插画 Spine 里的事件。
@@ -1911,7 +2854,14 @@ class SkinSwapper:
     def home_voice_map(self, swaps, rows=None):
         """方案里要借用来源语音包的主页插画：{原插画 ID: 来源插画 ID}。"""
         rows = rows or self._rows()
-        return {a: b for a, b, parts in swap_list(swaps) if wants(parts, 'home') and self.home_voice_borrow(a, b, rows)}
+        out = {}
+        for a, b, parts in swap_list(swaps):
+            if parts == SLEEVE_PARTS or str(b).startswith(thirdmod.MOD_PREFIX) or not wants(parts, 'home'):
+                continue
+            hb = b if parts == ('home',) else (self._home_source(rows, b) or b)
+            if self.home_voice_borrow(a, hb, rows):
+                out[a] = hb
+        return out
 
     def _rewrite_home_voice(self, mm, swaps):
         hv = self.home_voice_map(swaps)
@@ -1935,13 +2885,11 @@ class SkinSwapper:
     def card_art_list(self):
         """可以换成动态异画的卡：[{id: 普通卡 ID, hp: 高级异画卡 ID, name}]。"""
         rows = self._rows()
-        mrow = rows.get(MASTER_NAME)
-        data = self._read_orig(mrow) if mrow else None
-        if not data:
+        mm = self._master(rows)
+        if not mm:
             return []
-        mm = MasterMemory(data)
         cm = {r[0]: r for r in mm.table('CardMaster')}
-        lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        lab, _ = self._labels(rows)
         out = []
         for r in mm.table('HighPremiumCard'):
             hp = cm.get(r[0])
@@ -1956,25 +2904,275 @@ class SkinSwapper:
     def home_list(self):
         """所有主页插画：[{id, name, downloaded}]。ID 有三类：和主战者皮肤同号的、卡牌风格同号的、活动/幻境的。"""
         rows = self._rows()
-        mrow = rows.get(MASTER_NAME)
-        data = self._read_orig(mrow) if mrow else None
-        if not data:
+        mm = self._master(rows)
+        if not mm:
             return []
-        mm = MasterMemory(data)
-        lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        lab, _ = self._labels(rows)
+        _, home_by_id = self._asset_index(rows)
         out = []
         for r in mm.table('HomeIllustrationMaster'):
             hid = str(r[0])
-            need = [n for n in rows if HOME_ASSET.search(n) and tok(hid).search(n) and not n.startswith('sound/')]
+            need = home_by_id.get(hid, ())
             out.append({'id': hid, 'name': lab.get(f'HomeIllustrationName_{hid}') or hid,
                         'voice': self.home_has_voice(hid, rows),
                         'downloaded': bool(need) and all(self._file_ok(rows[n]) for n in need)})
         return out
 
+    # ---------- 卡背中文名 ----------
+    # 二代主数据 Sleeve 表的名字（SN_ 后面）大多是日文（卡牌风格卡背直接用日文卡名），文本表里也查不到 SN_ 键。
+    # 2026-12-04 用户：「有些卡背用的是日文名，看看能不能用中文」。只翻含假名的名字（本来就是中文的不动），按这个顺序找：
+    #   1. 文本表 ENT_<卡背编号>（编号会和别的东西撞号，格式对不上的不要）；
+    #   2. 卡背编号 ÷10 = 卡牌编号 → CN_<基础卡>_2（联动/异画的别名）、CN_<基础卡>（同样要格式对得上：
+    #      直接用 ÷10 会配错，比如「ハルウララ」配成了「叮当天使·莉亚」，所以不能无条件用）；
+    #   3. 去掉后缀（進化後、カードスタイル、プレミアム、対峙イラスト……）后按日文本名找：同名卡背 / 纹章、异画卡表 /
+    #      主战者的中文名；
+    #   4. 拆开「称号・名字」：名字查中文，称号在文本表里找「xx·名字」里字面最像的；其余片段按词表翻。
+    #   都翻不出来（还剩假名）就保留日文。
+    SLEEVE_SUFFIX = [('（カードスタイル）', '（卡牌风格）'), ('(カードスタイル)', '（卡牌风格）'),
+                     ('(カードスタイル）', '（卡牌风格）'), ('_カードスタイル', '（卡牌风格）'), ('_進化後', '（进化后）'),
+                     ('（進化後）', '（进化后）'), ('（進化前）', ''), ('_イラスト違い', '（异画）'),
+                     ('_対峙イラスト', '（对战立绘）'), ('_対峙', '（对战立绘）'), ('_プレミアム', '（豪华）'),
+                     (' プレミアム', '（豪华）'), ('_wiz1', '（一代角色）'), ('_ログインボーナス用', '（登录奖励）'),
+                     ('ログインボーナス用', '（登录奖励）'), ('_', '')]
+    SLEEVE_WORDS = [('スタンダード', '标准'), ('エルフ', '精灵'), ('ロイヤル', '皇家护卫'), ('ウィッチ', '巫师'),
+                    ('ドラゴン', '龙族'), ('ナイトメア', '梦魇'), ('ビショップ', '主教'), ('ネメシス', '复仇者'),
+                    ('ストーリー報酬スリーブ', '剧情奖励卡背'), ('の誕生日', '生日'), ('夏スリーブ', '夏日卡背'),
+                    ('葬送のフリーレン', '葬送的芙莉莲'), ('アニメ', '动画'), ('1期', '第1季'), ('2期', '第2季'),
+                    ('ティザー', '预告'), ('六竜イラスト（仮）', '六龙插画'), ('宿命の決戦', '宿命决战'),
+                    ('視座の交錯', '视角交错'), ('イラスト', '插画'), ('リンクスメイト', 'LinksMate'),
+                    ('レバンガ北海道', 'LEVANGA HOKKAIDO'), ('開幕戦チケット特典', '开幕战门票特典'), ('Kティザー', 'K预告'),
+                    ('スウィートタイム', '甜品时刻'), ('甘い誘惑', '甜美诱惑'),
+                    ('ゴジラコラボ', '哥斯拉联动'), ('カードスタイルイラスト', '卡牌风格插画'), ('バトルダンジョン', '战斗地城'),
+                    ('キングギドラ', '王者基多拉'), ('ゴジラ', '哥斯拉'), ('ル・オー', '龙敖'), ('カードスタイル', '卡牌风格'), ('グランプリ', '大奖赛'),
+                    ('_', ' ')]
+    # 日文新字体 → 简体，只用来比较「称号」字面像不像
+    SLEEVE_KANJI = dict(zip('緑剣術竜義槍戦贖終師継顕絶歌導弾騎団撃闘魔従霊祈誰為拳乃霧', '绿剑术龙义枪战赎终师继显绝歌导弹骑团击斗魔从灵祈谁为拳乃雾'))
+
+    def _sleeve_cn_names(self, rows, mm, sleeves):
+        """{卡背编号: 中文名}，找不到的不在里面。sleeves：Sleeve 表的行。"""
+        import re as _re
+        kana = _re.compile('[぀-ヿ]')
+        lab, _ = self._labels(rows)
+        try:
+            cm = {r[0]: r for r in mm.table('CardMaster')}
+        except Exception:
+            cm = {}
+
+        def shape_ok(jp, cn):
+            """日文和候选中文的格式对得上：不是纯英文；「称号・名字」对「称号·名字」，没有「・」的对没有「·」的。"""
+            if not cn or not isinstance(cn, str) or '\n' in cn or _re.fullmatch('[\x00-\x7f]+', cn):
+                return False
+            jp = jp.replace('＝', '・')                  # マリア＝マリス → 玛莉亚·玛丽丝
+            return ('・' in jp) == ('·' in cn)
+
+        def card_cn(c, jp):
+            r = cm.get(c)
+            if not r:
+                return None
+            for k in (f'CN_{r[1]}_2', f'CN_{r[1]}'):
+                v = lab.get(k)
+                if shape_ok(jp, v):
+                    return str(v)
+            return None
+
+        def ent(key, jp):
+            v = lab.get(f'ENT_{key}')
+            return str(v) if shape_ok(jp, v) else None
+
+        def strip(nm):
+            base, tail = nm.strip(), ''
+            changed = True
+            while changed:
+                changed = False
+                for jp, zh in self.SLEEVE_SUFFIX:
+                    if base.endswith(jp) and len(base) > len(jp):
+                        base, tail = base[:-len(jp)].strip(), zh + tail
+                        changed = True
+            return base, tail
+
+        jp2cn = {}
+        for t, ki, ni, div in (('EmblemMaster', 0, 2, 10), ('HighPremiumCard', 0, 1, 1)):
+            try:
+                for r in mm.table(t):
+                    nm = r[ni]
+                    if isinstance(nm, str) and kana.search(nm) and nm not in jp2cn:
+                        cn = ent(r[ki], nm) or card_cn(int(r[ki]) // div, nm)
+                        if cn:
+                            jp2cn[nm] = cn
+            except Exception:
+                pass
+        try:
+            for s in self.catalogue():
+                if s.get('nameJp') and s.get('name') and kana.search(s['nameJp']):
+                    jp2cn.setdefault(s['nameJp'], s['name'])
+        except Exception:
+            pass
+        for jp, cn in list(jp2cn.items()):           # 「称号・名字」→ 也记下名字本身
+            j, c = jp.replace('＝', '・'), cn
+            if '・' in j and '·' in c:
+                jp2cn.setdefault(j.rsplit('・', 1)[1], c.rsplit('·', 1)[1])
+        tails = {}                                  # 名字 → 文本表里所有「称号·名字」
+        for v in lab.values():
+            if isinstance(v, str) and '·' in v and '\n' not in v and len(v) < 30 and '：' not in v:
+                tails.setdefault(v.rsplit('·', 1)[1], set()).add(v)
+
+        def likeness(a, b):
+            a = ''.join(self.SLEEVE_KANJI.get(ch, ch) for ch in a)
+            return len(set(a) & set(b)) - (0 if a[:1] == b[:1] else 0.5)
+
+        def piece(t):
+            """一个片段：整段查表 →「称号・名字」→ 片段里的已知名字和词表。"""
+            if t in jp2cn:
+                return jp2cn[t]
+            words = dict(self.SLEEVE_WORDS)
+            if t in words:
+                return words[t]
+            if '・' in t:
+                title, name = t.rsplit('・', 1)
+                cn_name = jp2cn.get(name)
+                if cn_name:
+                    t0 = self.SLEEVE_KANJI.get(title[:1], title[:1])     # 同分时选含日文称号第一个字的（究明 → 深究，不是探明）
+                    best = max(sorted(tails.get(cn_name, ())),
+                               key=lambda v: (likeness(title, v.rsplit('·', 1)[0]), t0 in v, -len(v)), default=None)
+                    if best and likeness(title, best.rsplit('·', 1)[0]) >= 1:
+                        return best
+            for a, b in self.SLEEVE_WORDS:
+                t = t.replace(a, b)
+            for jp, zh in sorted(jp2cn.items(), key=lambda x: -len(x[0])):
+                if len(jp) >= 2 and jp in t:
+                    t = t.replace(jp, zh)
+            return t
+
+        out, pending = {}, []
+        for r in sleeves:
+            sid = str(r[0])
+            nm = str(r[1] or '')
+            nm = nm[3:] if nm.startswith('SN_') else nm
+            if not kana.search(nm):
+                continue                                # 本来就是中文 / 英文名，不动
+            base, tail = strip(nm)
+            cn = ent(sid, base) or (card_cn(int(sid) // 10, base) if sid.isdigit() else None)
+            if cn:
+                out[sid] = cn + tail
+                jp2cn.setdefault(base, cn)
+            else:
+                pending.append((sid, base, tail))
+        for sid, base, tail in pending:
+            parts = _re.split('(＆|&| |_)', base)
+            cn = ''.join(piece(p) if p not in ('＆', '&', ' ', '_') else {'＆': '&', '_': ' '}.get(p, p) for p in parts)
+            cn = cn.replace('・', '·').replace('＝', '·')
+            if not kana.search(cn):
+                out[sid] = cn.strip() + tail
+        return out
+
+    def sleeve_list(self):
+        """所有二代卡背：[{id, name, anim（动态卡背）, cat（分类名）, downloaded}]。
+        主数据 Sleeve 表：[0]ID [1]名字（SN_ 开头，后面就是显示的名字）[2]资源名 sleeve_<ID> [3]分类 [4]动态卡背。"""
+        rows = self._rows()
+        mm = self._master(rows)
+        if not mm:
+            return []
+        lab, _ = self._labels(rows)
+        table = mm.table('Sleeve')
+        try:
+            cn = self._sleeve_cn_names(rows, mm, table)
+        except Exception:
+            cn = {}
+        out = []
+        for r in table:
+            sid = str(r[0])
+            n = f'Sleeve/Materials/sleeve_{sid}_M'
+            if n not in rows:
+                continue
+            jp = str(r[1] or '')
+            jp = jp[3:] if jp.startswith('SN_') else jp
+            name = cn.get(sid) or lab.get(str(r[1] or '')) or jp or sid
+            out.append({'id': sid, 'name': str(name), 'nameJp': jp if jp != name else '',
+                        'anim': bool(r[4]) if len(r) > 4 else False,
+                        'cat': str(lab.get(f'FilterCategoryText_{r[3]}', '')) if len(r) > 3 else '',
+                        'downloaded': self._file_ok(rows[n])})
+        if self.sleeve1:
+            out += self.sleeve1.listing()
+        return out
+
+    def _sleeve_fx_plan(self, fx, rows):
+        """一代豪华卡背用到的特效贴图怎么放进二代包：二代有同名闪卡贴图（Card/Common/Foil/Textures/）就并进那个包直接用，
+        没有就借一个小的闪卡贴图包当载体、把一代贴图画进去。返回 ({一代贴图名: (二代贴图名, 是否载体)}, [要并进来的包])。"""
+        pre = 'Card/Common/Foil/Textures/'
+        need = sleeve1.fx_textures(fx)
+        spare = sorted((n for n in rows if n.startswith(pre) and n[len(pre):] not in need and self._file_ok(rows[n])),
+                       key=lambda n: rows[n]['l'])
+        spec, merge = {}, []
+        for name in need:
+            n = pre + name
+            if n in rows and self._file_ok(rows[n]):
+                spec[name] = (name, False)
+            elif spare:
+                n = spare.pop(0)
+                spec[name] = (n[len(pre):], True)
+            else:
+                continue
+            merge.append(n)
+        return spec, merge
+
+    def _sleeve_template(self, a, rows, anim=False):
+        """一代卡背画到目标 a 上时用哪个卡背的材质包当底子：a 是静态卡背、主贴图在包里就用它自己；
+        否则（动态卡背有遮罩/光效；240000001 的主贴图在外部包）借一个已下载的普通静态卡背。
+        anim：一代豪华卡背（有动态效果）要动态卡背当底子：a 是动态的就用它自己，否则借一个。"""
+        want_anim = anim
+        anim_of = getattr(self, '_sleeve_anim', None)
+        if anim_of is None:
+            anim_of = {}
+            try:
+                mm = MasterMemory(self._read_orig(rows[MASTER_NAME]))
+                anim_of = {str(r[0]): bool(r[4]) if len(r) > 4 else False for r in mm.table('Sleeve')}
+            except Exception:
+                pass
+            self._sleeve_anim = anim_of
+        ext = lambda i: f'Assets/_Wizard2Resources/Sleeve/Textures/sleeve_{i}' in rows  # noqa: E731
+        want = bool(want_anim)
+        if bool(anim_of.get(str(a))) == want and not ext(a):
+            return str(a)
+        for i in sorted(anim_of, key=lambda x: int(x) if x.isdigit() else 0):
+            n = f'Sleeve/Materials/sleeve_{i}_M'
+            if bool(anim_of[i]) == want and not ext(i) and n in rows and self._file_ok(rows[n]):
+                return i
+        return str(a)
+
     def quiet_effective(self):
         """实际生效的“关掉入场立绘”的卡（必须同时选了卡面异画）。"""
         art = {int(x) for x in self.card_art}
         return sorted(int(c) for c in self.card_quiet if int(c) in art)
+
+    def avatar_models(self):
+        """乐园小人：每个部位槽位可选的模型名（来自 master 表，只读原始数据）。"""
+        out = []
+        mm = self._master()
+        for slot, label, table in self.AVATAR_SLOTS:
+            if table not in mm.header:
+                continue
+            models = []
+            for r in mm.table(table):
+                if len(r) > 1 and isinstance(r[1], str) and r[1] not in models:
+                    models.append(r[1])
+            out.append({'slot': slot, 'label': label, 'table': table, 'models': models})
+        return out
+
+    def name_list(self):
+        """可以改名的卡：[{id: 基础卡 ID, name: 现在的卡名}]。"""
+        rows = self._rows()
+        mm = self._master(rows)
+        if not mm:
+            return []
+        lab, _ = self._labels(rows)
+        out = []
+        for r in mm.table('BaseCardMaster'):
+            cid = r[0]
+            key = f'CN_{cid}'
+            if key in lab:
+                out.append({'id': int(cid), 'name': str(lab[key])})
+        out.sort(key=lambda x: x['id'])
+        return out
 
     def card_style_list(self):
         """有卡牌风格的卡：[{id: 普通卡 ID, name, also: [一起换的同组卡名], origTex: 原卡面贴图,
@@ -1985,13 +3183,11 @@ class SkinSwapper:
         - 激奏/纹章等和原卡共用同一组风格的卡：并进原卡那一条（选风格时本来就一起换）。
         - 卡面资源不一定有自己的贴图（激奏版就借原卡的），贴图 ID 查 CardResourceMaster 第 3 列。"""
         rows = self._rows()
-        mrow = rows.get(MASTER_NAME)
-        data = self._read_orig(mrow) if mrow else None
-        if not data:
+        mm = self._master(rows)
+        if not mm:
             return []
-        mm = MasterMemory(data)
         cm = {r[0]: r for r in mm.table('CardMaster')}
-        lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        lab, _ = self._labels(rows)
         crm = {r[0]: r for r in mm.table('CardResourceMaster')}
 
         def voice(orig_res, res):
@@ -2008,6 +3204,8 @@ class SkinSwapper:
 
         groups = {}
         for r in mm.table('CardStyleResource'):
+            if r[0] in darkframe.SENTINELS:        # 暗金卡框补的哨兵行（CardStyleId.None），不是可选的风格
+                continue
             groups.setdefault(r[0], []).append(r)
         cards = {}
         for sid, rs in groups.items():
@@ -2142,15 +3340,13 @@ class SkinSwapper:
         """可以互换卡面的卡：{cards: [{id, name, cls, tex, evo, token, voice, also, downloaded}], classes: {职业: 名字}}。
         只列普通卡和衍生卡（1/9 开头、FoilType 0、有自己的贴图）；共用同一张贴图的卡（激奏版等）并成一条。"""
         rows = self._rows()
-        mrow = rows.get(MASTER_NAME)
-        data = self._read_orig(mrow) if mrow else None
-        if not data:
+        mm = self._master(rows)
+        if not mm:
             return {'cards': [], 'classes': {}}
-        mm = MasterMemory(data)
         cm = {r[0]: r for r in mm.table('CardMaster')}
         bcm = {r[0]: r for r in mm.table('BaseCardMaster')}
         crm = {r[0]: r for r in mm.table('CardResourceMaster')}
-        lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        lab, _ = self._labels(rows)
         classes = {str(i): lab.get(f'ClassName_{i:04d}') or f'职业 {i}' for i in sorted({b[2] for b in bcm.values()})}
         if classes.get('5', '').startswith('职业'):
             classes['5'] = '夜魔'
@@ -2223,6 +3419,131 @@ class SkinSwapper:
         if n:
             mm.set_table('CardResourceMaster', crt, high=True)
         return n
+
+    def _fit_custom_card_bundle(self, data_a, img, fit, limit, centering, na, notes):
+        """将用户图片重绘进目标卡面纹理包，若超长则自动按比例降分辨率或降色阶使其精确放进原文件大小。"""
+        full = repaint_bundle_image(data_a, img, fit=fit, bits=0, scale=1.0, centering=centering)
+        fitted = fit_size('bundle', full, limit)
+        if fitted is not None:
+            return fitted
+        packed = len(full)
+        s = min(0.95, (limit / max(1, packed)) ** 0.5 * 0.96)
+        while s >= 0.4:
+            out = repaint_bundle_image(data_a, img, fit=fit, bits=0, scale=s, centering=centering)
+            fitted = fit_size('bundle', out, limit)
+            if fitted is not None:
+                notes.append(f'{short(na)}：分辨率降到 {round(s * 100)}% 以放进原文件')
+                return fitted
+            s *= 0.9
+        for bits in (6, 5, 4, 3):
+            out = repaint_bundle_image(data_a, img, fit=fit, bits=bits, scale=0.75, centering=centering)
+            fitted = fit_size('bundle', out, limit)
+            if fitted is not None:
+                notes.append(f'{short(na)}：分辨率降到 75% 且颜色精度降到 {bits} 位以放进原文件')
+                return fitted
+        return None
+
+    def _custom_card_files(self, rows, files, groups, stats, report, progress=None, total=1):
+        """生成自定义卡面所需的纹理包写回字典（高清主图、低配图、卡表横条图；随从兼容进化后）。"""
+        cc = norm_custom_cards(self.custom_cards)
+        if not cc:
+            return
+        mrow = rows.get(MASTER_NAME)
+        mdata = self._read_orig(mrow) if mrow else None
+        if not mdata:
+            return
+        mm = MasterMemory(mdata)
+        cm = {r[0]: r for r in mm.table('CardMaster')}
+        crm = {r[0]: r for r in mm.table('CardResourceMaster')}
+        lab = {r[0]: r[1] for r in mm.table('MasterTextLabel')}
+        from PIL import Image
+        tasks = []
+        for cid_s, item in cc.items():
+            cid = item['cid']
+            r = cm.get(cid)
+            res = crm.get(r[2]) if r else None
+            tex = res[1] if res else None
+            if tex is None:
+                report.append(f'自定义卡面：找不到卡 {cid_s} 的贴图编号，跳过')
+                stats['skipped'] = stats.get('skipped', 0) + 1
+                continue
+            cname = lab.get(f'CN_{cid}') or cid_s
+            n_file = os.path.join(self.custom_cards_dir, item['normal']['file'])
+            if not os.path.isfile(n_file):
+                report.append(f'自定义卡面 {cname}：主图片文件丢失（{item["normal"]["file"]}），跳过')
+                stats['skipped'] = stats.get('skipped', 0) + 1
+                continue
+            slots = [(tex, n_file, item['normal']['sha1'], '未进化/主卡面')]
+            if self._has_evo(rows, tex):
+                if item.get('evo'):
+                    e_file = os.path.join(self.custom_cards_dir, item['evo']['file'])
+                    if os.path.isfile(e_file):
+                        slots.append((tex + 1, e_file, item['evo']['sha1'], '进化后'))
+                    elif item.get('evoSame', True):
+                        slots.append((tex + 1, n_file, item['normal']['sha1'], '进化后（复用主图）'))
+                elif item.get('evoSame', True):
+                    slots.append((tex + 1, n_file, item['normal']['sha1'], '进化后（复用主图）'))
+            for tid, ipath, isha, slot_label in slots:
+                targets = (
+                    (f'{self.TEX_PREFIX}{tid}', (0.5, 0.5)),
+                    (f'Card/MaterialsLow/{tid}_M', (0.5, 0.5)),
+                    (f'Card/Header/log_{tid}', (0.5, 0.32)),
+                )
+                for na, centering in targets:
+                    dst = rows.get(na)
+                    if not dst or not self._file_ok(dst):
+                        continue
+                    tasks.append((cid_s, cname, item['fit'], slot_label, na, dst, ipath, isha, centering))
+
+        if not tasks:
+            return
+        done_cards = {}
+        img_cache = {}
+        img_lock = threading.Lock()
+
+        def run_one(t):
+            cid_s, cname, fit, slot_label, na, dst, ipath, isha, centering = t
+            key = hashlib.sha1('\0'.join([
+                FIT_CACHE_VER, 'customcard', na, dst['h'], str(dst['l']), isha, fit, repr(centering),
+            ]).encode()).hexdigest()
+            hit = self._cache_get(key)
+            if hit is not None:
+                return t, hit
+            notes = []
+            try:
+                data_a = self._read_orig(dst)
+                if not data_a:
+                    return t, (None, [f'自定义卡面 {cname}：读不到原包 {short(na)}'], {'skipped': 1})
+                with img_lock:
+                    im = img_cache.get(ipath)
+                    if im is None:
+                        with Image.open(ipath) as raw_im:
+                            im = raw_im.convert('RGBA')
+                        img_cache[ipath] = im
+                fitted = self._fit_custom_card_bundle(data_a, im, fit, dst['l'], centering, na, notes)
+                res = (fitted, notes, {} if fitted is not None else {'too_big': 1})
+                if fitted is None:
+                    notes.append(f'自定义卡面 {cname}：{short(na)} 放不进原文件，跳过')
+                self._cache_put(key, res)
+                return t, res
+            except Exception as ex:
+                return t, (None, [f'自定义卡面 {cname}：{short(na)} 失败（{ex}）'], {'failed': 1})
+
+        if progress:
+            progress(max(0, total - 1), total, f'正在生成 {len(cc)} 张自定义卡面…')
+        workers = min(4, max(1, len(tasks)))
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for t, (fitted, notes, add) in ex.map(run_one, tasks):
+                cid_s, cname, fit, slot_label, na, dst, *_ = t
+                report.extend(notes)
+                for sk, v in add.items():
+                    stats[sk] = stats.get(sk, 0) + v
+                if fitted is not None:
+                    files[dst['h']] = (na, xor_file(fitted, dst['e']))
+                    groups[dst['h']] = f'customcard:{cid_s}'
+                    done_cards[cid_s] = (cname, done_cards.get(cid_s, (cname, 0))[1] + 1)
+        for cid_s, (cname, cnt) in done_cards.items():
+            report.append(f'自定义卡面：{cname} 已替换 {cnt} 个贴图包')
 
     def _rewrite_cards(self, mm):
         """把 card_art 里的卡（普通版和闪卡版）显示成它的动态异画（卡面互换选了“异画”的，显示成来源卡的异画）：
@@ -2349,33 +3670,65 @@ class SkinSwapper:
         if progress:
             progress(k, total, f'{short(name)}：来源比原文件大，正在估算压缩后大小')
         try:
-            # 多线程分段估算 LZMA 大小（几秒 → 1 秒）；估算放得下才真正压一次
-            est = estimate_lzma_size(UnityPy.load(out).file.save(packer='none'))
+            # 多线程分段估算 LZMA 大小（几秒 → 1 秒）；估算放得下才真正压一次，复用同一个 UnityPy 实例
+            env = UnityPy.load(out)
+            est = estimate_lzma_size(env.file.save(packer='none'))
             base = est
             if est <= size * 1.02:
                 if progress:
                     progress(k, total, f'{short(name)}：正在压缩')
-                lz = UnityPy.load(out).file.save(packer='lzma')
+                lz = env.file.save(packer='lzma')
                 if len(lz) <= size:
                     return lz + b'\x00' * (size - len(lz))
                 base = len(lz)
         except Exception:
             return None
-        scale = min(0.95, math.sqrt(size * 0.9 / max(1, base)))
+        has_bg = has_bg_texture(out)
+        if has_bg and size >= base * 0.72:
+            _check(cancel)
+            if progress:
+                progress(k, total, f'{short(name)}：优先压缩背景纹理以保留主体原图')
+            try:
+                small_bg = shrink_bundle(out, 1.0, bg_scale=0.45)
+                cand_bg = small_bg if len(small_bg) <= size else UnityPy.load(small_bg).file.save(packer='lzma')
+                if len(cand_bg) <= size:
+                    report.append(f'{short(name)}：来源比原文件大，已压缩背景（45%），主体纹理保留 100% 原生分辨率')
+                    return cand_bg + b'\x00' * (size - len(cand_bg))
+                base = min(base, len(cand_bg))
+            except Exception:
+                pass
+        scale = min(0.96, math.sqrt(size * (1.02 if has_bg else 0.93) / max(1, base)))
         for attempt in range(6):
             if scale < 0.2:
                 break
             _check(cancel)
+            bg_s = max(0.25, min(0.35, scale * 0.40)) if has_bg else None
             if progress:
-                progress(k, total, f'{short(name)}：纹理缩小到 {scale:.0%} 并重新编码')
+                msg = (f'{short(name)}：主体纹理 {scale:.0%} / 背景 {bg_s:.0%} 并重新编码'
+                       if bg_s is not None else f'{short(name)}：纹理缩小到 {scale:.0%} 并重新编码')
+                progress(k, total, msg)
             try:
-                small = shrink_bundle(out, scale)
+                small = shrink_bundle(out, scale, bg_scale=bg_s)
             except Exception as ex:
                 report.append(f'{short(name)} 缩小纹理失败：{ex}')
                 return None
             cand = small if len(small) <= size else UnityPy.load(small).file.save(packer='lzma')
             if len(cand) <= size:
-                report.append(f'{short(name)}：来源比原文件大，纹理已缩小到 {scale:.0%}')
+                if len(cand) <= size * 0.98 and scale < 0.97:
+                    up_s = min(0.98, scale * math.sqrt(size / len(cand)) * 0.992)
+                    if up_s - scale >= 0.01:
+                        up_bgs = max(0.25, min(0.35, up_s * 0.40)) if has_bg else None
+                        try:
+                            up_small = shrink_bundle(out, up_s, bg_scale=up_bgs)
+                            up_cand = up_small if len(up_small) <= size else UnityPy.load(up_small).file.save(packer='lzma')
+                            if len(up_cand) <= size:
+                                scale, bg_s, cand = up_s, up_bgs, up_cand
+                        except Exception:
+                            pass
+                if bg_s is not None:
+                    report.append(f'{short(name)}：来源比原文件大，主体保留 {scale:.0%} 分辨率（背景压缩到 {bg_s:.0%}）')
+                else:
+                    report.append(f'{short(name)}：来源比原文件大，纹理已缩小到 {scale:.0%}')
                 return cand + b'\x00' * (size - len(cand))
             # 按实际大小自适应调整下一轮比例（纹理面积 ∝ scale²）
             scale *= max(0.5, min(0.95, math.sqrt(size / len(cand)) * 0.97))
@@ -2399,11 +3752,31 @@ class SkinSwapper:
             return True, '卡牌风格语音设置有变化'
         if self.faces_effective() != norm_faces(self.state.get('card_faces')):
             return True, '卡面互换设置有变化'
-        patch = self._code_patch()
-        if self.uses_foil_code() and any(st['state'] in ('orig', 'partial') for st in patch.status(self.data_dir)):
-            return True, '游戏更新了代码文件，卡面异画需要重新替换一次'
-        if self.home_voice_map(want) and any(st['home'] in ('orig', 'partial') for st in patch.status(self.data_dir)):
-            return True, '游戏更新了代码文件，主页插画的语音需要重新替换一次'
+        if bool(self.frame_gold) != bool(self.state.get('frame_gold')):
+            return True, '暗金卡框设置有变化'
+        foil_sc = norm_foil_scenes(self.foil_scenes)
+        if foil_sc != norm_foil_scenes(self.state.get('foil_scenes')):
+            return True, '普卡显示为闪卡设置有变化'
+        need_foil = self.uses_foil_code()
+        need_home = self.home_voice_map(want)
+        if need_foil or need_home or self.frame_gold or (foil_sc and not self.is_intl()):
+            sts = self._code_patch().status(self.data_dir)
+            if need_foil and any(st['state'] in ('orig', 'partial') for st in sts):
+                return True, '游戏更新了代码文件，卡面异画需要重新替换一次'
+            if need_home and any(st['home'] in ('orig', 'partial') for st in sts):
+                return True, '游戏更新了代码文件，主页插画的语音需要重新替换一次'
+            if self.frame_gold and any(st.get('frame_gold') in ('orig', 'partial') for st in sts):
+                return True, '游戏更新了代码文件，暗金卡框修复需要重新应用'
+            if foil_sc and not self.is_intl() and any(
+                    st.get('foil') in ('orig', 'partial') or norm_foil_scenes(st.get('foil_scenes')) != foil_sc
+                    for st in sts):
+                return True, '游戏更新了代码文件，普卡显示为闪卡需要重新替换一次'
+        if (any(sleeve1.is_classic(b) for _a, b, _p in have) and self.state.get('sleeve1_algo') != sleeve1.VER):
+            # 一代卡背的处理方式更新了（2026-12-02：动态卡背载体贴图丢透明通道出黑斑，修好后要重新生成）
+            return True, '工具更新了一代卡背的生成方式（修复动态卡背的黑斑和点卡背时游戏崩溃），需要重新替换一次'
+        if self.state.get('classic') and self.state.get('classic_algo') != classic.ALGO_VER:
+            # 一代主战者的生成方式更新了（2026-12-01：换了新版工具后自动检查仍说「替换仍然有效」，游戏里还是旧效果）
+            return True, '工具更新了一代主战者的生成方式（赛马娘进化、待机动画等），需要重新替换一次'
         if self.logic_stale():
             return True, '工具更新了替换方式（修复了卡牌风格不生效等问题），需要重新替换一次'
         for h, rec in self.state.get('files', {}).items():

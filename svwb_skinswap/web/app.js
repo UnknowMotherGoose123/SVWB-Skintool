@@ -2,6 +2,7 @@
 /* 影之诗工具箱 —— 界面逻辑（原生 JS，无依赖） */
 
 const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const base = (p) => String(p).split('/').pop();
 
@@ -42,6 +43,9 @@ const S = {
   unread: 0,
   resultSeq: null,
   offline: false,
+  offlineSince: 0,
+  offlineToast: null,
+  toastSeen: {},
   dirOpen: false,
   dirDismissed: false,
   detected: null,
@@ -77,6 +81,11 @@ async function api(path, body) {
 
 /* ------------------------------------------------------------------ 提示 */
 function toast(kind, title, text, ms = 4200) {
+  // 同一条提示 10 秒内只弹一次：后台被重启/接管时轮询会连续失败，别把提示堆成一片
+  const key = kind + '|' + title + '|' + (text || '');
+  const now = Date.now();
+  if (S.toastSeen[key] && now - S.toastSeen[key] < 10000) return null;
+  S.toastSeen[key] = now;
   const icon = { ok: 'i-check', err: 'i-warn', warn: 'i-warn', info: 'i-info' }[kind] || 'i-info';
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
@@ -85,6 +94,7 @@ function toast(kind, title, text, ms = 4200) {
   const kill = () => { el.classList.add('out'); setTimeout(() => el.remove(), 220); };
   const t = setTimeout(kill, ms);
   el.addEventListener('click', () => { clearTimeout(t); kill(); });
+  return el;
 }
 const fail = (e) => toast('err', '操作失败', e.message || String(e), 6000);
 
@@ -93,7 +103,14 @@ async function poll() {
   try {
     const st = await api('/api/state');
     if (S.updating && st.app.version !== S.updating.from) { location.reload(); return; }   // 新版本起来了
-    if (S.offline && !S.updating) toast('ok', '已重新连接到后台');
+    if (st.app.build && S.build && st.app.build !== S.build) { location.reload(); return; }   // 后台换成了另一份程序（重新打开了新的 exe）
+    if (st.app.build) S.build = st.app.build;
+    if (S.offline) {
+      // 断线提示只在真的断了一段时间后才报；短闪断（后台重启/切换版本）直接静默恢复
+      if (S.offlineSince && Date.now() - S.offlineSince > 2500) toast('ok', '已重新连接到后台');
+      if (S.offlineToast) { S.offlineToast.remove(); S.offlineToast = null; }
+      S.offlineSince = 0;
+    }
     S.offline = false;
     onState(st);
   } catch (e) {
@@ -105,7 +122,8 @@ async function poll() {
     }
     if (!S.offline && !S.updating) {
       S.offline = true;
-      toast('err', '与工具后台的连接中断', '如果关掉了程序，请重新打开。', 8000);
+      S.offlineSince = Date.now();
+      S.offlineToast = toast('err', '与工具后台的连接中断', '如果关掉了程序，请重新打开。', 8000);
       setDot('err');
     }
   }
@@ -135,12 +153,18 @@ function onState(st) {
   const sig = JSON.stringify([st.plan, st.applied, st.dirty]);
   if (sig !== S.planSig) { S.planSig = sig; renderPlan(); renderGrid(); }
   renderActions(st);
+  renderPlanSummary(st);
   renderMbar(st);
   renderCardArt(st);
   renderCardStyle(st);
+  renderNameDot(st);
+  renderGoldFrame(st);
   renderHomeBar(st);
+  renderSleeveBar(st);
   renderClassicBar(st);
   renderFaceBar(st);
+  renderCustomCardBar(st);
+  renderModsBar(st);
   renderTask(st.task);
 
   if (st.logSeq !== S.logSeq) loadLogs();
@@ -182,6 +206,13 @@ function renderBanners(st) {
   const run = st.game.running;
   $('#bannerRunning').hidden = !run;
   if (run) $('#runningName').textContent = run;
+  const env = st.envProblem;
+  $('#bannerEnv').hidden = !env;
+  if (env) {
+    $('#envText').textContent = env.text;
+    $('#bannerEnv').classList.toggle('banner-danger', env.level === 'danger');
+    $('#bannerEnv').classList.toggle('banner-warn', env.level !== 'danger');
+  }
   const m = st.meta;
   const broken = !!(m && m.broken);
   const unreadable = !!(m && m.unreadable);
@@ -220,6 +251,8 @@ async function loadSkins(ver) {
     renderSlots();
     renderPlan();
     if (S.a && S.b) loadPreview();
+    // 一代主战者页在皮肤列表加载完之前打开过（比如工具启动时停在这一页），当时拿到的可放皮肤是空的：重新取一次
+    if (S.tab === 'classic' && S.state && S.state.classic && S.state.classic.pack) openClassic();
   } catch (e) {
     S.skinsVer = -1;
     fail(e);
@@ -549,6 +582,9 @@ function renderPreview() {
   if (p.categories.some((c) => c.key === 'model' && c.items.some((it) => it.status === 'merge'))) {
     notes.push('进化时人物的动作和随动作出现的特效由模型自己播放，归在“主战者模型”里，跟模型一起替换。');
   }
+  if (p.homeUnavail && A && B) {
+    notes.push(`「${B.name}」没有对应的默认主页插画，「${A.name}」的主页插画会保持原样；想换主页插画请到左侧「主页插画」选项卡单独选一张。`);
+  }
   if (p.keep && p.keep.length && A && B) {
     notes.push(`另有 ${p.keep.length} 项是「${A.name}」独有、「${B.name}」没有对应的资源，会保持原样。`);
   }
@@ -631,7 +667,7 @@ function renderPlan() {
     const A = S.byId.get(x.target), B = S.byId.get(x.source);
     const ok = applied.has(sig(x));
     const ps = partsSummary(x.parts);
-    return `<div class="plan-row" data-t="${x.target}" data-s="${x.source}" tabindex="0" title="点击在上方查看这一组">
+    return `<div class="plan-row" data-t="${x.target}" data-s="${x.source}" tabindex="0" title="点击在右边查看这一组">
       <img class="av a" src="/img/icon/${x.target}" alt="" onerror="this.style.visibility='hidden'">
       <span class="nm">${esc(A ? A.name : x.target)}<small>#${x.target}</small></span>
       <svg class="ico to"><use href="#i-arrow"/></svg>
@@ -644,9 +680,33 @@ function renderPlan() {
   // 还有已生效但已从方案移除的
   const removed = st.applied.filter((x) => !st.plan.some((p) => p.target === x.target && p.source === x.source));
   if (removed.length && st.plan.length === 0) {
-    list.innerHTML = `<div class="plan-empty" style="color:var(--warn)">方案已清空，但游戏里仍有 ${removed.length} 组替换生效中。点下方按钮即可撤销。</div>`;
+    list.innerHTML = `<div class="plan-empty" style="color:var(--warn)">方案已清空，但游戏里仍有 ${removed.length} 组替换生效中。点右下角的按钮即可撤销。</div>`;
     $('#planEmpty').hidden = true;
   }
+  renderPlanSummary(st);
+}
+
+const FOIL_SC_NAMES = { battle: '战斗中', deck: '牌组', collection: '收藏详情' };
+function foilFmt(sc) { return (sc || []).map((k) => FOIL_SC_NAMES[k] || k).join('/'); }
+
+/* 右边折叠成一项的「替换方案」：一行概要，点开在左边看详情 */
+function renderPlanSummary(st) {
+  const n = (x) => (Array.isArray(x) ? x.length : Object.keys(x || {}).length);
+  const parts = [];
+  if (st.plan.length) parts.push(`换皮 ${st.plan.length} 组`);
+  if (n(st.cardArt)) parts.push(`异画 ${n(st.cardArt)} 张`);
+  if (n(st.foilScenes)) parts.push(`普卡闪卡（${foilFmt(st.foilScenes)}）`);
+  if (n(st.cardStyle)) parts.push(`风格 ${n(st.cardStyle)} 张`);
+  if (n(st.cardFaces)) parts.push(`卡面互换 ${n(st.cardFaces)} 张`);
+  if (n(st.customCards)) parts.push(`自定义卡面 ${n(st.customCards)} 张`);
+  if (n(st.homeSwaps)) parts.push(`主页插画 ${n(st.homeSwaps)} 张`);
+  if (n(st.sleeves)) parts.push(`卡背 ${n(st.sleeves)} 个`);
+  if (n(st.modPlan)) parts.push(`第三方 Mod ${n(st.modPlan)} 组`);
+  if (n(st.names)) parts.push(`改名 ${n(st.names)} 张`);
+  if (!$('#classicBar').hidden && classicPlan(st).length) parts.push(`一代 ${classicPlan(st).length} 组`);
+  $('#planSumText').textContent = parts.length ? parts.join(' · ') : '还没有替换方案';
+  $('#planSumDirty').hidden = !st.dirty;
+  $('#planCount').textContent = st.plan.length ? `${st.plan.length} 组` : '';
 }
 
 /* ------------------------------------------------------------------ 操作区 */
@@ -656,9 +716,11 @@ function renderActions(st) {
   const btn = $('#btnApply');
   const txt = $('#applyText');
   const planN = st.plan.length + (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length
-    + (st.cardFaces || []).length + classicPlan(st).length;
+    + (st.sleeves || []).length + ((st.foilScenes || []).length ? 1 : 0)
+    + (st.cardFaces || []).length + Object.keys(st.customCards || {}).length + (st.modPlan || []).length + classicPlan(st).length;
   const appliedN = st.applied.length + (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length
-    + (st.homeApplied || []).length + (st.cardFacesApplied || []).length + classicApplied(st).length;
+    + (st.sleevesApplied || []).length + ((st.foilScenesApplied || []).length ? 1 : 0)
+    + (st.homeApplied || []).length + (st.cardFacesApplied || []).length + Object.keys(st.customCardsApplied || {}).length + (st.modApplied || []).length + classicApplied(st).length;
   let label = '一键替换', disabled = blocked;
   if (!planN && !appliedN) { disabled = true; btn.title = '先在上方选好两侧皮肤并加入方案'; }
   else if (!planN && appliedN) { label = '应用（撤销全部替换）'; btn.title = ''; }
@@ -668,6 +730,7 @@ function renderActions(st) {
   txt.textContent = label;
   btn.disabled = disabled;
   $('#btnRevert').disabled = blocked || (!appliedN && !planN);
+  $('#btnPick').disabled = blocked || (!appliedN && !planN);
   $('#btnCheck').disabled = !st.game.ok || busy;
   // 免模拟器启动：电脑上找到了合作版启动器才显示；游戏在运行或正在替换时不能点
   $('#btnLaunch').hidden = !st.game.launcher;
@@ -693,9 +756,11 @@ function renderMbar(st) {
   });
   const extra = [
     [(st.cardArt || []).length, '张卡面异画'], [Object.keys(st.cardStyle || {}).length, '张卡牌风格'],
-    [(st.cardFaces || []).length, '张卡面互换'], [(st.homeSwaps || []).length, '组主页插画'],
+    [(st.cardFaces || []).length, '张卡面互换'], [Object.keys(st.customCards || {}).length, '张自定义卡面'],
+    [(st.modPlan || []).length, '个第三方 Mod'], [(st.homeSwaps || []).length, '组主页插画'],
     [classicPlan(st).length, '个一代主战者'],
   ].filter(([n]) => n).map(([n, t]) => `${n} ${t}`);
+  if ((st.foilScenes || []).length) extra.push(`普卡闪卡(${foilFmt(st.foilScenes)})`);
   const parts = names.concat(extra);
   $('#mbarPlan').textContent = parts.length ? parts.join('，') : '还没有替换方案，先在下面选皮肤';
   const btn = $('#btnApply');
@@ -829,24 +894,106 @@ async function doApply() {
   const st = S.state;
   if (!st) return;
   const art = (st.cardArt || []).length + Object.keys(st.cardStyle || {}).length + (st.homeSwaps || []).length
-    + (st.cardFaces || []).length + classicPlan(st).length;
+    + ((st.foilScenes || []).length ? 1 : 0)
+    + (st.cardFaces || []).length + Object.keys(st.customCards || {}).length + (st.modPlan || []).length + classicPlan(st).length;
   const artApplied = (st.cardArtApplied || []).length + Object.keys(st.cardStyleApplied || {}).length + (st.homeApplied || []).length
-    + (st.cardFacesApplied || []).length + classicApplied(st).length;
+    + ((st.foilScenesApplied || []).length ? 1 : 0)
+    + (st.cardFacesApplied || []).length + Object.keys(st.customCardsApplied || {}).length + (st.modApplied || []).length + classicApplied(st).length;
   if (!st.plan.length && !art && (st.applied.length || artApplied)) { openConfirm(); return; }
   try { onState(await api('/api/apply', {})); } catch (e) { fail(e); }
 }
 
+/* ------------------------------------------------------------------ 只替换选中的 */
+const PICK_ST = { done: '已生效', new: '待应用', changed: '有改动', remove: '待取消' };
+const PICK_KIND = { skin: '换皮', classic: '一代主战者', home: '主页插画', cards: '卡面', sleeve: '卡背', customcard: '自定义卡面', mod: '第三方 Mod' };
+async function openPick() {
+  const st = S.state;
+  if (st && st.game && st.game.running) { toast('warn', '游戏正在运行', '替换前请先完全退出游戏。', 5000); return; }
+  let d;
+  try { d = await api('/api/groups'); } catch (e) { fail(e); return; }
+  S.pickGroups = d.groups || [];
+  S.pickSel = new Set(S.pickGroups.filter((g) => g.status !== 'done').map((g) => g.key));
+  if (d.stale) toast('info', '工具更新了替换方式', '建议用「一键替换」全部重新替换一次。', 6000);
+  renderPick();
+  $('#pickOverlay').hidden = false;
+}
+function renderPick() {
+  const box = $('#pickList');
+  const gs = S.pickGroups || [];
+  if (!gs.length) box.innerHTML = '<div class="pick-empty">还没有替换方案</div>';
+  else {
+    box.innerHTML = gs.map((g) => `
+      <label class="pick-item${S.pickSel.has(g.key) ? ' on' : ''}">
+        <input type="checkbox" data-key="${esc(g.key)}"${S.pickSel.has(g.key) ? ' checked' : ''}>
+        <div class="pick-main">
+          <div class="pick-label" title="${esc(g.label)}">${esc(g.label)}</div>
+          ${g.was ? `<div class="pick-was" title="${esc(g.was)}">游戏里现在：${esc(g.was)}</div>` : ''}
+        </div>
+        <span class="pick-kind">${esc(PICK_KIND[g.kind] || '')}</span>
+        <span class="pick-st ${g.status}">${PICK_ST[g.status] || g.status}</span>
+      </label>`).join('');
+  }
+  const n = S.pickSel.size;
+  $('#pickCount').textContent = `共 ${gs.length} 项 · 已选 ${n} 项`;
+  $('#pickYesText').textContent = n ? `替换选中的（${n} 项）` : '替换选中的';
+  $('#pickYes').disabled = !n || !!(S.state && S.state.task);
+}
+function closePick() { $('#pickOverlay').hidden = true; }
+async function doPick() {
+  const keys = [...S.pickSel];
+  if (!keys.length) return;
+  closePick();
+  try { onState(await api('/api/apply', { groups: keys })); } catch (e) { fail(e); }
+}
+
+function renderFoilPanel(st) {
+  const intl = !!(st.intl && st.intl.encrypted);
+  const sc = st.foilScenes || [];
+  if (sc.length) S.foilLast = sc.slice();
+  const en = $('#foilEnable');
+  if (en) {
+    en.checked = sc.length > 0;
+    en.disabled = intl || !!st.task;
+  }
+  const shown = sc.length ? sc : (S.foilLast || ['battle']);
+  $$('#foilScenesWrap input[name="foilScene"]').forEach((cb) => {
+    cb.checked = shown.includes(cb.value);
+    cb.disabled = intl || !sc.length || !!st.task;
+    cb.closest('label').classList.toggle('off', cb.disabled);
+  });
+  const note = $('#foilNote');
+  if (note) {
+    note.textContent = intl
+      ? '国际服暂时不支持“普卡显示为官方闪卡”（仅国服生效）。'
+      : '仅修改所选场景的客户端视觉效果，100% 不影响抽卡包开包、分解合成与对手视角；改动后点右边的「一键替换」生效。';
+  }
+}
+
+async function saveFoilScenes(scenes) {
+  try { onState(await api('/api/foil_scenes', { scenes })); } catch (e) { fail(e); }
+}
+
 /* ------------------------------------------------------------------ 卡面异画 */
 function renderCardArt(st) {
+  renderFoilPanel(st);
   const sel = [...(st.cardArt || [])].sort(), done = [...(st.cardArtApplied || [])].sort();
+  const fSel = st.foilScenes || [], fDone = st.foilScenesApplied || [];
+  const fSame = JSON.stringify(fSel) === JSON.stringify(fDone);
   const sum = $('#cardArtSum');
   const qSame = JSON.stringify((st.cardQuiet || []).filter((x) => sel.includes(x)).sort()) === JSON.stringify([...(st.cardQuietApplied || [])].sort());
-  if (!sel.length && !done.length) sum.textContent = '把普通卡显示成带动画的高级异画';
-  else if (JSON.stringify(sel) === JSON.stringify(done) && qSame) sum.innerHTML = `<span class="on">${sel.length} 张已生效</span>`;
-  else if (!sel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原卡面';
-  else sum.innerHTML = `<span class="on">已选 ${sel.length} 张</span> · 点「一键替换」生效`;
+  const artSame = JSON.stringify(sel) === JSON.stringify(done) && qSame;
+  const fTxt = fSel.length ? `普卡闪卡(${foilFmt(fSel)})` : '';
+  if (!sel.length && !done.length && !fSel.length && !fDone.length) sum.textContent = '把普通卡显示成带动画的高级异画或官方闪卡';
+  else if (artSame && fSame) {
+    const segs = (sel.length ? [`${sel.length} 张异画`] : []).concat(fTxt ? [fTxt] : []);
+    sum.innerHTML = `<span class="on">${segs.join(' + ')} 已生效</span>`;
+  } else if (!sel.length && !fSel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原卡面';
+  else {
+    const segs = (sel.length ? [`已选 ${sel.length} 张异画`] : []).concat(fTxt ? [fTxt] : []);
+    sum.innerHTML = `<span class="on">${segs.join(' + ')}</span> · 点「一键替换」生效`;
+  }
   $('#btnCardArt').disabled = !st.game.ok || !!st.task;
-  $('#dotArt').hidden = JSON.stringify(sel) === JSON.stringify(done) && qSame;
+  $('#dotArt').hidden = artSame && fSame;
 }
 
 async function openCards() {
@@ -902,10 +1049,73 @@ function renderCardStyle(st) {
   $('#dotStyle').hidden = styleKey(sel) === styleKey(done);
 }
 
+function renderNameDot(st) {
+  const want = st.names || {}, done = st.namesApplied || {};
+  const changed = Object.keys(want).length > 0 && styleKey(want) !== styleKey(done);
+  const dot = $('#dotName');
+  if (dot) dot.hidden = !changed;
+}
+
+function renderGoldFrame(st) {
+  // 暗金卡框开关跟着后端状态走（切换后会立刻保存）
+  const box = $('#styleGoldFrame');
+  const intl = !!(st.intl && st.intl.encrypted);
+  if (box) {
+    box.checked = !!st.frameGold && !intl;
+    box.disabled = intl;
+    const lab = box.closest('label');
+    if (lab) {
+      lab.classList.toggle('off', intl);
+      lab.title = intl ? '国际服暂不支持暗金卡框（缺少战场卡框的修复，开了会让战场上所有卡都变暗金）。'
+        : '给官方有暗金框版本的卡显示暗金框，其它卡保持默认。官方暗金框的形状改不了，只换颜色质感；在游戏里要完全退出再替换。';
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ 卡牌改名 */
+async function openNames() {
+  S.names = Object.assign({}, (S.state && S.state.names) || {});
+  const q = $('#nameSearch');
+  q.value = '';
+  if (!S.nameCards) {
+    try { S.nameCards = (await api('/api/names')).cards; } catch (e) { fail(e); return; }
+  }
+  renderNames();
+  q.focus();
+}
+
+function renderNames() {
+  const q = ($('#nameSearch').value || '').trim();
+  const all = S.nameCards || [];
+  const list = all.filter((c) => !q || c.name.includes(q) || String(c.id).includes(q));
+  const shown = list.slice(0, 300);
+  $('#nameList').innerHTML = shown.length ? shown.map((c) => {
+    const v = S.names[c.id] || '';
+    return `<div class="name-row"><div class="nm">${esc(c.name)}<small>#${c.id}</small></div>
+      <input type="text" class="name-input" data-id="${c.id}" maxlength="40" value="${esc(v)}"
+        placeholder="${esc(c.name)}" spellcheck="false"></div>`;
+  }).join('') + (list.length > shown.length ? `<div class="plan-empty">还有 ${list.length - shown.length} 张没显示，输入卡名或 ID 继续找</div>` : '')
+    : '<div class="plan-empty">没有找到这张卡</div>';
+  $('#nameCount').textContent = `已改 ${Object.keys(S.names).length} 张 / 共 ${all.length} 张`;
+}
+
+let nameTimer = 0;
+function queueSaveNames() {
+  clearTimeout(nameTimer);
+  nameTimer = setTimeout(saveNames, 400);
+}
+
+async function saveNames() {
+  try {
+    onState(await api('/api/names', { names: S.names }));
+  } catch (e) { fail(e); }
+}
+
 async function openStyles() {
   S.styleSel = Object.assign({}, (S.state && S.state.cardStyle) || {});
   S.styleKeep = new Set(((S.state && S.state.cardStyleKeepVoice) || []).map(String));
   $('#styleVoiceAll').checked = !S.state || S.state.cardStyleVoice !== false;
+  $('#styleGoldFrame').checked = !!(S.state && S.state.frameGold);
   $('#styleSearch').value = '';
   $('#styleOnlySel').checked = false;
   if (!S.styleCards) {
@@ -950,12 +1160,12 @@ async function saveStyles() {
   try {
     const keepVoice = [...S.styleKeep].filter((id) => S.styleSel[id]).map(Number);
     const voice = $('#styleVoiceAll').checked;
-    onState(await api('/api/card_style', { styles: S.styleSel, keepVoice, voice }));
+    onState(await api('/api/card_style', { styles: S.styleSel, keepVoice, voice, frame: $('#styleGoldFrame').checked }));
   } catch (e) { fail(e); }
 }
 
 /* ------------------------------------------------------------------ 选项卡 */
-const TAB_PANES = { art: '#cardOverlay', style: '#styleOverlay', face: '#faceOverlay', home: '#homeOverlay', classic: '#classicOverlay' };
+const TAB_PANES = { art: '#cardOverlay', style: '#styleOverlay', name: '#nameOverlay', face: '#faceOverlay', customcard: '#customCardOverlay', home: '#homeOverlay', sleeve: '#sleeveOverlay', mods: '#modsOverlay', classic: '#classicOverlay', avatar: '#avatarOverlay' };
 function mountPanes() {
   // 卡面异画 / 卡牌风格 / 主页插画原来是弹窗：把内容搬进主区域左栏，作为选项卡页面
   for (const [k, sel] of Object.entries(TAB_PANES)) {
@@ -977,25 +1187,31 @@ function phoneLayout() {
 }
 
 function setTab(t) {
-  // 一代主战者暂时隐藏（语音还没修好），上次停在那个选项卡的也回到主战者换皮
-  if (!['skin', 'art', 'style', 'face', 'home', 'settings'].includes(t) ) t = 'skin';
+  if (!['skin', 'art', 'style', 'name', 'avatar', 'face', 'customcard', 'home', 'sleeve', 'mods', 'classic', 'settings', 'plan'].includes(t)) t = 'skin';
+  if (t === 'plan' && S.tab && S.tab !== 'plan') S.prevTab = S.tab;      // 「返回」回到点开前的那一页
   S.tab = t;
   $('#app').dataset.tab = t;
   document.querySelectorAll('#tabs .tab').forEach((b) => b.classList.toggle('on', b.dataset.tab === t));
   $('.browser').hidden = t !== 'skin';
-  for (const k of Object.keys(TAB_PANES)) $(`#pane-${k}`).hidden = t !== k;
+  for (const k of Object.keys(TAB_PANES)) { const p = $(`#pane-${k}`); if (p) p.hidden = t !== k; }
   $('#pane-settings').hidden = t !== 'settings';
+  $('#pane-plan').hidden = t !== 'plan';
+  $('#planSummary').classList.toggle('on', t === 'plan');
   $('#btnSettings').classList.toggle('on', t === 'settings');
   if (t === 'settings') { renderSwatches(); loadProfiles(); }
   S.paneInit = !!(S.state && S.state.game.ok);
   if (S.paneInit) {
     if (t === 'art') openCards();
     else if (t === 'style') openStyles();
+    else if (t === 'name') openNames();
     else if (t === 'home') openHomes();
+    else if (t === 'sleeve') openSleeves();
     else if (t === 'face') openFaces();
+    else if (t === 'customcard') openCustomCards();
+    else if (t === 'mods') openMods();
     else if (t === 'classic') openClassic();
   }
-  try { localStorage.setItem('svwb.tab', t); } catch (e) { /* 忽略 */ }
+  if (t !== 'plan') { try { localStorage.setItem('svwb.tab', t); } catch (e) { /* 忽略 */ } }
 }
 
 /* ------------------------------------------------------------------ 外观：主题、主题色 */
@@ -1259,9 +1475,15 @@ function renderHomes() {
   const q = $('#homeSearch').value.trim();
   const all = S.homes || [];
   const list = all.filter((h) => !q || h.name.includes(q) || h.id.includes(q));
-  const used = new Set(S.homeSel.map((p) => p.target));
-  $('#homeGrid').innerHTML = list.length ? list.map((h) => `<button type="button" class="home-tile${pk.a.includes(h.id) ? ' is-a' : ''}${pk.b === h.id ? ' is-b' : ''}" data-id="${h.id}"${h.downloaded ? '' : ' disabled title="这张主页插画还没下载"'}>
-      <img src="/img/home/${h.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${used.has(h.id) ? '<i class="face-mark">已换</i>' : ''}${h.voice ? '<i class="home-vo">语音</i>' : ''}<span>${esc(h.name)}</span></button>`).join('')
+  const appliedMap = new Map(((S.state && S.state.homeApplied) || []).map((p) => [p.target, p.source]));
+  const selMap = new Map(S.homeSel.map((p) => [p.target, p.source]));
+  $('#homeGrid').innerHTML = list.length ? list.map((h) => {
+    const src = selMap.get(h.id);
+    const badge = !src ? '' : appliedMap.get(h.id) === src ? '<i class="face-mark">已生效</i>'
+      : '<i class="face-mark" title="已在方案中，点右边「一键替换」后写入游戏">待应用</i>';
+    return `<button type="button" class="home-tile${pk.a.includes(h.id) ? ' is-a' : ''}${pk.b === h.id ? ' is-b' : ''}" data-id="${h.id}"${h.downloaded ? '' : ' disabled title="这张主页插画还没下载"'}>
+      <img src="/img/home/${h.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${badge}${h.voice ? '<i class="home-vo">语音</i>' : ''}<span>${esc(h.name)}</span></button>`;
+  }).join('')
     : '<div class="plan-empty">没有找到这张插画</div>';
   $('#homeCount').textContent = `已选 ${S.homeSel.length} 组 / 共 ${all.length} 张`;
 }
@@ -1269,6 +1491,87 @@ function renderHomes() {
 async function saveHomes() {
   try {
     onState(await api('/api/home_swaps', { pairs: S.homeSel }));
+  } catch (e) { fail(e); }
+}
+
+/* ------------------------------------------------------------------ 卡背 */
+function sleeveName(id) { const x = (S.sleeves || []).find((v) => v.id === String(id)); return x ? x.name : String(id); }
+function renderSleeveBar(st) {
+  const sel = st.sleeves || [], done = st.sleevesApplied || [];
+  const sum = $('#sleeveSum');
+  if (!sel.length && !done.length) sum.textContent = '把你装备的卡背显示成其它任意一个';
+  else if (pairKey(sel) === pairKey(done)) sum.innerHTML = `<span class="on">${sel.length} 组已生效</span>`;
+  else if (!sel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原样';
+  else sum.innerHTML = `<span class="on">已选 ${sel.length} 组</span> · 点「一键替换」生效`;
+  $('#btnSleeve').disabled = !st.game.ok || !!st.task;
+  $('#dotSleeve').hidden = pairKey(sel) === pairKey(done);
+  renderSleeve1(st);
+  const sleevePane = $('#pane-sleeve');
+  if (!S.sleeves && sleevePane && !sleevePane.hidden && !S.sleevesLoading) {
+    // 刚导入/换了一代卡背数据包：重新读卡背列表
+    S.sleevesLoading = true;
+    api('/api/sleeve_list').then((r) => { S.sleeves = r.sleeves; renderSleeves(); })
+      .catch(fail).finally(() => { S.sleevesLoading = false; });
+  }
+}
+
+function renderSleeve1(st) {
+  const pk = st && st.sleeve1;
+  $('#sleeve1Text').textContent = pk
+    ? `已导入一代卡背数据包：${pk.count} 个一代卡背（${Math.round(pk.size / 1048576)} MB），可以选在「想显示成」`
+    : '还没有导入一代卡背数据包（.svsleeve 文件）：导入后一代（怀旧服）的卡背也能选在「想显示成」';
+  $('#sleeve1Import').textContent = pk ? '换一个数据包…' : '导入一代卡背…';
+  const c1 = $('#sleeveGen').querySelector('option[value="c1"]');
+  c1.textContent = pk ? `只看一代卡背（${pk.count}）` : '只看一代卡背（需先导入数据包）';
+  const key = JSON.stringify(pk || null);
+  if (S.sleeve1Seen !== undefined && S.sleeve1Seen !== key) S.sleeves = null;   // 换了数据包：重新读卡背列表
+  S.sleeve1Seen = key;
+}
+
+async function openSleeves() {
+  S.sleeveSel = ((S.state && S.state.sleeves) || []).map((p) => ({ target: p.target, source: p.source }));
+  S.sleevePick = { a: [], b: '', slot: 'a' };
+  $('#sleeveSearch').value = '';
+  renderSleeve1(S.state);
+  if (!S.sleeves) {
+    try { S.sleeves = (await api('/api/sleeve_list')).sleeves; } catch (e) { fail(e); return; }
+  }
+  renderSleeves();
+  $('#sleeveSearch').focus();
+}
+
+function renderSleeves() {
+  const pk = S.sleevePick;
+  const slotA = $('#sleeveSlotA'), slotB = $('#sleeveSlotB');
+  slotA.classList.toggle('active', pk.slot === 'a');
+  slotA.classList.toggle('filled', pk.a.length > 0);
+  slotA.querySelector('b').textContent = !pk.a.length ? '点下面的卡背（可多选）'
+    : pk.a.length === 1 ? sleeveName(pk.a[0]) : `已选 ${pk.a.length} 个`;
+  slotB.classList.toggle('active', pk.slot === 'b');
+  slotB.classList.toggle('filled', !!pk.b);
+  slotB.querySelector('b').textContent = pk.b ? sleeveName(pk.b) : '点下面的卡背';
+  const ok = pk.a.filter((x) => x !== pk.b);
+  $('#sleeveAdd').disabled = !ok.length || !pk.b;
+  $('#sleeveAdd').textContent = ok.length > 1 && pk.b ? `加入 ${ok.length} 组` : '加入';
+  $('#sleevePairs').innerHTML = S.sleeveSel.map((p, i) => `<span class="home-pair">${esc(sleeveName(p.target))} → ${esc(sleeveName(p.source))}<button type="button" data-del="${i}" title="移除">×</button></span>`).join('');
+  const q = $('#sleeveSearch').value.trim();
+  const animOnly = $('#sleeveAnimOnly').checked;
+  const gen = $('#sleeveGen').value;          // '' 全部 / 'wb' 二代 / 'c1' 一代
+  const all = S.sleeves || [];
+  const list = all.filter((x) => (!q || x.name.includes(q) || (x.nameJp || '').includes(q) || x.id.includes(q) || (x.cat || '').includes(q))
+    && (!animOnly || x.anim) && (!gen || (gen === 'c1') === !!x.classic));
+  const used = new Set(S.sleeveSel.map((p) => p.target));
+  $('#sleeveGrid').innerHTML = list.length ? list.map((x) => `<button type="button" class="home-tile sleeve-tile${pk.a.includes(x.id) ? ' is-a' : ''}${pk.b === x.id ? ' is-b' : ''}" data-id="${x.id}"${x.downloaded ? '' : ' disabled title="这个卡背还没下载"'} title="${esc(x.name)}${x.nameJp ? '（日文名：' + esc(x.nameJp) + '）' : ''}（${x.id}${x.cat ? ' · ' + esc(x.cat) : ''}）">
+      <img src="/img/sleeve/${x.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${used.has(x.id) ? '<i class="face-mark">已换</i>' : ''}${x.anim || x.classic ? `<i class="home-vo${x.classic ? ' gen-c1' : ''}">${[x.classic && '一代', x.anim && '动态'].filter(Boolean).join(' · ')}</i>` : ''}<span>${esc(x.name)}</span></button>`).join('')
+    : `<div class="plan-empty">${gen === 'c1' && !all.some((x) => x.classic) ? '还没有导入一代卡背数据包：点上面的「导入一代卡背…」' : '没有找到这个卡背'}</div>`;
+  const nC1 = all.filter((x) => x.classic).length;
+  $('#sleeveGen').querySelector('option[value="wb"]').textContent = `只看二代卡背（${all.length - nC1}）`;
+  $('#sleeveCount').textContent = `已选 ${S.sleeveSel.length} 组 · 显示 ${list.length} / ${all.length}`;
+}
+
+async function saveSleeves() {
+  try {
+    onState(await api('/api/sleeves', { pairs: S.sleeveSel }));
   } catch (e) { fail(e); }
 }
 
@@ -1327,6 +1630,7 @@ async function openClassic() {
     S.classicById = Object.fromEntries(d.leaders.map((L) => [L.id, L]));
     S.classicTargets = new Set(d.targets);
     S.classicSpecial = new Set(d.special || []);
+    S.classicFrame = new Set(d.frameTargets || []);
   } catch (e) { fail(e); return; }
   const sel = $('#classicClass');
   const cls = [...new Map(S.classic.map((L) => [L.cls, L.clsName])).entries()].sort((a, b) => a[0] - b[0]);
@@ -1344,25 +1648,47 @@ function renderClassic() {
   slotB.classList.toggle('filled', !!pk.b);
   slotB.querySelector('b').textContent = pk.b ? classicName(pk.b) : '点下面的主战者';
   $('#classicAdd').disabled = !pk.a || !pk.b;
-  const plan = new Set((S.state && S.state.plan || []).map((x) => x.target));
-  $('#classicPairs').innerHTML = S.classicSel.map((p, i) => `<span class="home-pair"${plan.has(p.target) ? ' title="这个皮肤在「主战者换皮」里也有方案，以那边为准"' : ''}>${esc(wbName(p.target))} → ${esc(classicName(p.source))}${plan.has(p.target) ? '（以换皮方案为准）' : ''}<button type="button" data-del="${i}" title="移除">×</button></span>`).join('');
+  // 换皮方案里同一个目标：包含主战者模型（或全部替换）→ 一代让出来；只换一部分（比如只换对战立绘用二代原生的开战立绘）→ 一代照常，只让出那几部分
+  const planParts = new Map();
+  (S.state && S.state.plan || []).forEach((x) => {
+    const parts = x.parts || null;
+    if (parts && parts.length === 1 && parts[0] === 'home') return;
+    planParts.set(x.target, parts);
+  });
+  const PART_ZH = { model: '主战者模型', vs: '对战立绘', evolve: '进化演出', evo_point: '进化点插图', battle_ui: '战斗界面',
+    portrait: '头像与卡组', voice: '语音', sfx: '音效', other: '其他', home: '主页插画', subtitle: '字幕' };
+  const note = (t) => {
+    if (!planParts.has(t)) return ['', ''];
+    const parts = planParts.get(t);
+    if (!parts || parts.includes('model')) return ['（以换皮方案为准）', '这个皮肤在「主战者换皮」里也有方案（含主战者模型），以那边为准'];
+    const names = parts.filter((k) => k !== 'subtitle').map((k) => PART_ZH[k] || k).join('、');
+    return [`（${names}用换皮方案）`, `「主战者换皮」里给这个皮肤设了${names}，这几部分用那边的来源，其余照常用一代主战者`];
+  };
+  $('#classicPairs').innerHTML = S.classicSel.map((p, i) => { const [tag, tip] = note(p.target); return `<span class="home-pair"${tip ? ` title="${esc(tip)}"` : ''}>${esc(wbName(p.target))} → ${esc(classicName(p.source))}${esc(tag)}<button type="button" data-del="${i}" title="移除">×</button></span>`; }).join('');
   const q = $('#classicSearch').value.trim();
   const grid = $('#classicGrid');
   if (pk.slot === 'a') {
     const used = new Set(S.classicSel.map((p) => p.target));
-    const list = (S.skins || []).filter((s) => S.classicTargets.has(s.id) && (!q || s.name.includes(q) || s.id.includes(q)));
+    const fr = S.classicFrame || new Set();
+    const frameOnly = $('#classicFrameOnly').checked;
+    const list = (S.skins || []).filter((s) => S.classicTargets.has(s.id) && (!q || s.name.includes(q) || s.id.includes(q)) && (!frameOnly || fr.has(s.id)));
     grid.classList.remove('classic-sv1');
     const sp = S.classicSpecial || new Set();
-    grid.innerHTML = list.length ? list.map((s) => `<button type="button" class="home-tile${pk.a === s.id ? ' is-a' : ''}" data-id="${s.id}"${sp.has(s.id) ? ' title="特殊皮肤：放一代主战者后，进化和超进化改用普通皮肤的通用效果，专属边框也换回普通的"' : ''}>
-      <img src="/img/thumb/${s.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${used.has(s.id) ? '<i class="face-mark">已选</i>' : sp.has(s.id) ? '<i class="face-mark">通用进化</i>' : ''}<span>${esc(s.name)}</span></button>`).join('')
+    const tip = (id) => fr.has(id) ? '可带一代边框：这个豪华皮肤独占一套专属边框，放一代主战者后战斗边框、进化点框换成一代主战者的边框（进化和超进化用普通皮肤的通用效果）'
+      : sp.has(id) ? '特殊皮肤：放一代主战者后，进化和超进化改用普通皮肤的通用效果；它的专属边框和别的皮肤共用，不能换成一代边框，会换回普通的'
+      : '普通皮肤：没有专属边框，放一代主战者后不显示一代边框（要边框请选标「可带边框」的豪华皮肤）';
+    const mark = (id) => fr.has(id) ? '<i class="face-mark frame-ok">可带边框</i>' : sp.has(id) ? '<i class="face-mark">通用进化</i>' : '';
+    grid.innerHTML = list.length ? list.map((s) => `<button type="button" class="home-tile${pk.a === s.id ? ' is-a' : ''}" data-id="${s.id}" title="${esc(s.name + '：' + tip(s.id))}">
+      <img src="/img/thumb/${s.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${used.has(s.id) ? '<i class="face-mark">已选</i>' : mark(s.id)}<span>${esc(s.name)}</span></button>`).join('')
       : '<div class="plan-empty">没有找到皮肤（皮肤的模型要先在游戏里下载）</div>';
-    $('#classicCount').textContent = `可放一代主战者的二代皮肤 ${list.length} 个 · 已选 ${S.classicSel.length} 组`;
+    $('#classicCount').textContent = `可放一代主战者的二代皮肤 ${list.length} 个（可带边框 ${[...fr].filter((x) => S.classicTargets.has(x)).length} 个）· 已选 ${S.classicSel.length} 组`;
   } else {
     const c = $('#classicClass').value;
     const list = (S.classic || []).filter((L) => (!c || String(L.cls) === c) && (!q || L.name.includes(q) || L.nameJp.includes(q) || L.id.includes(q)));
     grid.classList.add('classic-sv1');
-    grid.innerHTML = list.length ? list.map((L) => `<button type="button" class="home-tile${pk.b === L.id ? ' is-b' : ''}" data-id="${L.id}" title="${esc(L.name + (L.nameJp ? '（' + L.nameJp + '）' : '') + ' · ' + L.clsName + ' · 语音 ' + L.voices + ' 句' + (L.texts ? '' : ' · 没有台词字幕'))}">
-      <img src="/classic/head/${L.id}.webp" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><span>${esc(L.name)}</span></button>`).join('')
+    const FRAME_TIP = { own: '有一代专属边框', group: '有一代系列专属边框', default: '用一代通用边框' };
+    grid.innerHTML = list.length ? list.map((L) => `<button type="button" class="home-tile${pk.b === L.id ? ' is-b' : ''}" data-id="${L.id}" title="${esc(L.name + (L.nameJp ? '（' + L.nameJp + '）' : '') + ' · ' + L.clsName + ' · 语音 ' + L.voices + ' 句' + (L.texts ? '' : ' · 没有台词字幕') + ' · ' + (FRAME_TIP[L.frame] || FRAME_TIP.default) + '：要显示边框，请放到标「可带边框」的豪华皮肤上')}">
+      <img src="/classic/head/${L.id}.webp" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${L.frame === 'own' || L.frame === 'group' ? '<i class="face-mark frame-ok">专属边框</i>' : ''}<span>${esc(L.name)}</span></button>`).join('')
       : '<div class="plan-empty">没有找到这个主战者</div>';
     $('#classicCount').textContent = `一代主战者 ${list.length} / ${(S.classic || []).length} 个`;
   }
@@ -1453,6 +1779,242 @@ async function saveFaces() {
   try {
     onState(await api('/api/card_faces', { pairs: S.faceSel }));
   } catch (e) { fail(e); }
+}
+
+/* ------------------------------------------------------------------ 自定义卡面 */
+function ccKey(map) {
+  return JSON.stringify(Object.keys(map || {}).sort().map((k) => {
+    const v = map[k] || {};
+    return [k, v.fit || 'cover', !!v.evoSame, v.normalSha1 || '', v.evoSha1 || ''];
+  }));
+}
+function renderCustomCardBar(st) {
+  const cur = st.customCards || {}, done = st.customCardsApplied || {};
+  const n = Object.keys(cur).length, m = Object.keys(done).length;
+  const sum = $('#customCardSum');
+  if (!n && !m) sum.textContent = '用自己上传的图片替换指定卡牌的原图卡面';
+  else if (ccKey(cur) === ccKey(done)) sum.innerHTML = `<span class="on">${n} 张已生效</span>`;
+  else if (!n) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原样';
+  else sum.innerHTML = `<span class="on">已设置 ${n} 张</span> · 点「一键替换」生效`;
+  $('#btnCustomCard').disabled = !st.game.ok || !!st.task;
+  $('#dotCustomCard').hidden = ccKey(cur) === ccKey(done);
+  if (S.tab === 'customcard' && S.faces) {
+    renderCustomCardPairs();
+    renderCustomCardEditor();
+  }
+}
+
+async function openCustomCards() {
+  if (!S.faces) {
+    try {
+      const r = await api('/api/card_faces');
+      S.faces = r.cards;
+      S.faceById = {};
+      r.cards.forEach((c) => { S.faceById[c.id] = c; });
+      const opts = '<option value="">全部职业</option>'
+        + Object.entries(r.classes || {}).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('');
+      $('#faceClass').innerHTML = opts;
+      $('#ccClass').innerHTML = opts;
+    } catch (e) { fail(e); return; }
+  } else if (!$('#ccClass').options.length || $('#ccClass').options.length === 1) {
+    $('#ccClass').innerHTML = $('#faceClass').innerHTML;
+  }
+  renderCustomCardPairs();
+  renderCustomCardGrid();
+  renderCustomCardEditor();
+}
+
+function renderCustomCardPairs() {
+  const cc = (S.state && S.state.customCards) || {};
+  const keys = Object.keys(cc).sort((a, b) => Number(a) - Number(b));
+  $('#ccPairs').innerHTML = keys.map((k) => {
+    const nm = (S.faceById && S.faceById[Number(k)]) ? S.faceById[Number(k)].name : k;
+    return `<span class="home-pair${S.ccCid === Number(k) ? ' is-sel' : ''}" data-cc-pick="${k}">${esc(nm)}<button type="button" data-cc-del="${k}" title="移除">×</button></span>`;
+  }).join('');
+}
+
+function renderCustomCardEditor() {
+  const card = S.ccCid && S.faceById ? S.faceById[S.ccCid] : null;
+  $('#ccEmpty').hidden = !!card;
+  $('#ccPanel').hidden = !card;
+  if (!card) return;
+  const st = S.state || {};
+  const cc = (st.customCards && st.customCards[String(card.id)]) || null;
+  const over = (st.cardArt || []).includes(card.id) || String(card.id) in (st.cardStyle || {})
+    || (st.cardFaces || []).some((p) => p.target === card.id);
+  $('#ccCardName').textContent = card.name;
+  const notes = [];
+  if (card.also && card.also.length) notes.push(`同一卡面共用：${card.also.join('、')}`);
+  if (over) notes.push('提示：该卡已选异画/风格/卡面互换，游戏中以那边为准');
+  $('#ccCardMeta').textContent = notes.join(' · ') || `ID ${card.id}`;
+  $('#ccRemoveCard').hidden = !cc;
+
+  const fit = cc ? cc.fit : 'cover';
+  const evoSame = cc ? cc.evoSame !== false : true;
+  $('#ccFit').value = fit;
+  $('#ccEvoSame').checked = evoSame;
+  $('#ccBoxNorm').classList.toggle('is-contain', fit === 'contain');
+  $('#ccBoxEvo').classList.toggle('is-contain', fit === 'contain');
+
+  $('#ccOrigNorm').src = `/img/cardtex/${card.tex}`;
+  if (cc && cc.normalUrl) {
+    $('#ccNewNorm').src = cc.normalUrl;
+    $('#ccNewNorm').hidden = false;
+    $('#ccHintNorm').hidden = true;
+  } else {
+    $('#ccNewNorm').hidden = true;
+    $('#ccHintNorm').hidden = false;
+  }
+
+  $('#ccEvoSlot').hidden = !card.evo;
+  $('#ccEvoSameWrap').hidden = !card.evo;
+  if (card.evo) {
+    $('#ccOrigEvo').src = `/img/cardtex/${card.tex + 1}`;
+    const hasEvo = !!(cc && cc.evoUrl);
+    const evoPreviewUrl = hasEvo ? cc.evoUrl : (cc && cc.normalUrl && evoSame ? cc.normalUrl : '');
+    $('#ccClearEvo').hidden = !hasEvo;
+    if (evoPreviewUrl) {
+      $('#ccNewEvo').src = evoPreviewUrl;
+      $('#ccNewEvo').hidden = false;
+      $('#ccHintEvo').hidden = true;
+    } else {
+      $('#ccNewEvo').hidden = true;
+      $('#ccHintEvo').hidden = false;
+      $('#ccHintEvo').textContent = evoSame ? '将复用主图' : '保留原进化图';
+    }
+  }
+}
+
+function renderCustomCardGrid() {
+  const q = $('#ccSearch').value.trim(), cls = $('#ccClass').value;
+  const tok = $('#ccToken').checked, onlySet = $('#ccOnlySet').checked;
+  const cc = (S.state && S.state.customCards) || {};
+  const list = (S.faces || []).filter((c) => (tok || !c.token) && (!cls || String(c.cls) === cls)
+    && (!onlySet || String(c.id) in cc)
+    && (!q || c.name.includes(q) || String(c.id).includes(q) || c.also.some((n) => n.includes(q))));
+  $('#ccGrid').innerHTML = list.length ? list.map((c) => {
+    const has = String(c.id) in cc;
+    const isCur = S.ccCid === c.id;
+    return `<button type="button" class="home-tile face-tile${has ? ' is-cc' : ''}${isCur ? ' is-a' : ''}" data-id="${c.id}" title="${esc(c.name + (c.also.length ? '\n同一卡面：' + c.also.join('、') : ''))}">
+      <img src="/img/cardtex/${c.tex}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${has ? '<i class="cc-badge">已改</i>' : ''}<span>${esc(c.name)}</span></button>`;
+  }).join('') : '<div class="plan-empty">没有找到符合条件的卡牌</div>';
+  $('#ccCount').textContent = `已自定义 ${Object.keys(cc).length} 张 / 共 ${(S.faces || []).length} 张`;
+}
+
+async function uploadCustomCardImage(file, slot) {
+  if (!file || !S.ccCid) return;
+  if (file.size > 30 * 1024 * 1024) { toast('warn', '图片太大了', '请换一张 30 MB 以内的图片。'); return; }
+  const data = await new Promise((ok, bad) => {
+    const r = new FileReader();
+    r.onload = () => ok(r.result);
+    r.onerror = () => bad(new Error('读取图片失败'));
+    r.readAsDataURL(file);
+  }).catch((err) => { fail(err); return null; });
+  if (!data) return;
+  try {
+    const st = await api('/api/custom_cards', {
+      action: 'set', cid: S.ccCid, slot, data,
+      fit: $('#ccFit').value, evoSame: $('#ccEvoSame').checked,
+    });
+    onState(st);
+    renderCustomCardGrid();
+    renderCustomCardEditor();
+    toast('ok', '已保存自定义卡面', '点右下角「一键替换」写进游戏即可生效。');
+  } catch (err) { fail(err); }
+}
+
+/* ------------------------------------------------------------------ 第三方 Mod 自定义主战者 */
+const MOD_CAT_ZH = {
+  model: '模型', vs: '立绘', evolve: '进化', evo_point: '进化点',
+  battle_ui: '战斗UI', portrait: '头像', voice: '语音', sfx: '音效', home: '主页', other: '其他',
+};
+function modKey(arr) {
+  return JSON.stringify((arr || []).map((x) => [x.target, x.modId, x.parts || null]).sort());
+}
+function renderModsBar(st) {
+  const sel = st.modPlan || [], done = st.modApplied || [];
+  const sum = $('#modsSum');
+  if (!sel.length && !done.length) sum.textContent = '导入外部主战者 Mod 自动扫描并指定目标主战者';
+  else if (modKey(sel) === modKey(done)) sum.innerHTML = `<span class="on">${sel.length} 组已生效</span>`;
+  else if (!sel.length) sum.innerHTML = '已全部取消 · 点「一键替换」恢复原样';
+  else sum.innerHTML = `<span class="on">已选 ${sel.length} 组</span> · 点「一键替换」生效`;
+  $('#btnMods').disabled = !st.game.ok || !!st.task;
+  $('#dotMods').hidden = modKey(sel) === modKey(done);
+  if (S.tab === 'mods') renderModsPane();
+}
+
+function openMods() {
+  if (!S.modPick) S.modPick = { a: '', b: '', slot: 'a' };
+  const st = S.state || {};
+  if (!S.modPick.b && st.mods && st.mods.length === 1) S.modPick.b = st.mods[0].id;
+  renderModsPane();
+}
+
+function renderModsPane() {
+  const st = S.state || {};
+  const mods = st.mods || [];
+  const modById = Object.fromEntries(mods.map((m) => [m.id, m]));
+  const pk = S.modPick || { a: '', b: '', slot: 'a' };
+  S.modPick = pk;
+  const plan = st.modPlan || [];
+
+  const skA = pk.a ? S.byId.get(pk.a) : null;
+  const mB = pk.b ? modById[pk.b] : null;
+  $('#modSlotA').classList.toggle('active', pk.slot === 'a');
+  $('#modSlotA').classList.toggle('filled', !!pk.a);
+  $('#modSlotA').querySelector('b').textContent = skA ? `${skA.name}(${skA.id})` : (pk.a || '点下面选目标');
+  $('#modSlotB').classList.toggle('active', pk.slot === 'b');
+  $('#modSlotB').classList.toggle('filled', !!mB);
+  $('#modSlotB').querySelector('b').textContent = mB ? mB.name : '点下面选 Mod';
+  $('#modAdd').disabled = !(pk.a && mB);
+
+  $('#modPairs').innerHTML = plan.map((p, i) => {
+    const sk = S.byId.get(p.target);
+    const md = modById[p.modId];
+    return `<span class="home-pair">${esc(sk ? sk.name : p.target)} ← ${esc(md ? md.name : p.modId)}<button type="button" data-md-del="${i}" title="移除">×</button></span>`;
+  }).join('');
+
+  $('#modLibCount').textContent = `${mods.length} 个`;
+  $('#modLib').innerHTML = mods.length ? mods.map((m) => {
+    const tags = Object.entries(m.cats || {}).map(([k, v]) => `<span class="mod-tag">${esc(MOD_CAT_ZH[k] || k)} ${v}</span>`).join('');
+    const srcTxt = m.origId ? `来自 ${esc(m.origName || m.origId)}` : '自动识别';
+    const warnTxt = m.unmatchedCount ? ` · ${m.unmatchedCount} 个未识别` : '';
+    return `<div class="mod-card${pk.b === m.id ? ' is-b' : ''}" data-mod-id="${esc(m.id)}">
+      <div class="mod-thumb">${m.thumbUrl ? `<img src="${m.thumbUrl}" alt="" loading="lazy">` : 'Mod'}</div>
+      <div class="mod-info">
+        <div class="mod-name" title="${esc(m.name)}">${esc(m.name)}</div>
+        <div class="mod-sub" title="${esc((m.unmatched || []).join(', '))}">${srcTxt} · ${m.assetCount} 项资源${warnTxt}</div>
+        <div class="mod-tags">${tags}</div>
+      </div>
+      <div class="mod-acts">
+        <button type="button" class="btn btn-sm btn-ghost" data-mod-ren="${esc(m.id)}">改名</button>
+        <button type="button" class="btn btn-sm btn-danger-ghost" data-mod-rm="${esc(m.id)}">删除</button>
+      </div>
+    </div>`;
+  }).join('') : '<div class="pick-empty">还没有导入第三方 Mod，点上方「扫描 Mod 文件夹…」或「扫描压缩包…」添加。</div>';
+
+  const q = $('#modTargetSearch').value.trim().toLowerCase();
+  const usedTargets = new Set(plan.map((p) => p.target));
+  const skins = (S.skins || []).filter((s) => s.downloaded && (!q || s.name.toLowerCase().includes(q) || s.id.includes(q)));
+  $('#modTargetGrid').innerHTML = skins.length ? skins.map((s) => `<button type="button" class="home-tile face-tile${pk.a === s.id ? ' is-a' : ''}${usedTargets.has(s.id) ? ' is-cc' : ''}" data-id="${s.id}" title="${esc(s.name)} (${s.id})">
+      <img src="/img/thumb/${s.id}" alt="" loading="lazy">${usedTargets.has(s.id) ? '<i class="cc-badge">已配</i>' : ''}<span>${esc(s.name)}</span></button>`).join('')
+    : '<div class="plan-empty">没有找到已下载的目标主战者</div>';
+}
+
+async function importThirdMod(body) {
+  const b1 = $('#modImportDir'), b2 = $('#modImportFile');
+  b1.disabled = true; b2.disabled = true;
+  try {
+    const r = await api('/api/mods/import', body);
+    if (r.state) onState(r.state);
+    if (!r.cancelled && r.imported) {
+      if (!S.modPick) S.modPick = { a: '', b: '', slot: 'a' };
+      S.modPick.b = r.imported;
+      if (r.origId && S.byId.has(String(r.origId)) && !S.modPick.a) S.modPick.a = String(r.origId);
+      renderModsPane();
+      toast('ok', '扫描导入完成', `识别到 ${r.assetCount} 项主战者资源${r.unmatchedCount ? `（${r.unmatchedCount} 个文件未识别）` : ''}`);
+    }
+  } catch (e) { fail(e); } finally { b1.disabled = false; b2.disabled = false; }
 }
 
 /* ------------------------------------------------------------------ 工具新版本 */
@@ -1683,6 +2245,41 @@ function toggleLog(force) {
   if (open) { S.unread = 0; renderLogBadge(); renderLogs(); const box = $('#logList'); box.scrollTop = box.scrollHeight; }
 }
 
+async function exportRecentLogs() {
+  const btn = $('#btnLogExport');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/log/export', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`导出失败（${res.status}）`);
+    const blob = await res.blob();
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    const fname = `影之诗工具箱日志-${stamp}.txt`;
+    if (window.SvApp && (window.SvApp.share || window.SvApp.copy)) {
+      const text = await blob.text();
+      if (window.SvApp.share) {
+        window.SvApp.share(text);
+        toast('ok', '已调起分享日志', '可保存或发送到其他应用');
+      } else if (window.SvApp.copy(text)) {
+        toast('ok', '已复制最近日志', '日志内容已复制到剪贴板');
+      }
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    toast('ok', '已导出最近日志', `文件名：${fname}`);
+  } catch (e) {
+    fail(e);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ------------------------------------------------------------------ 事件 */
 function bind() {
   $('#classBar').addEventListener('click', (e) => {
@@ -1779,6 +2376,8 @@ function bind() {
   $('#planList').addEventListener('keydown', (e) => {
     if ((e.key === 'Enter' || e.key === ' ') && e.target.classList.contains('plan-row')) { e.preventDefault(); e.target.click(); }
   });
+  $('#planSummary').addEventListener('click', () => setTab(S.tab === 'plan' ? (S.prevTab || 'skin') : 'plan'));
+  $('#planBack').addEventListener('click', () => setTab(S.prevTab || 'skin'));
   $('#btnApply').addEventListener('click', doApply);
   $('#mbarApply').addEventListener('click', doApply);
   $('#btnRestoreMeta').addEventListener('click', async () => {
@@ -1808,6 +2407,18 @@ function bind() {
     applyUI(Object.assign({}, S.ui, { bgAlpha: v }));
   });
   $('#bgAlpha').addEventListener('change', (e) => saveUI({ bgAlpha: +e.target.value }));
+  $('#btnPick').addEventListener('click', openPick);
+  $('#pickNo').addEventListener('click', closePick);
+  $('#pickYes').addEventListener('click', doPick);
+  $('#pickAll').addEventListener('click', () => { S.pickSel = new Set((S.pickGroups || []).map((g) => g.key)); renderPick(); });
+  $('#pickChanged').addEventListener('click', () => { S.pickSel = new Set((S.pickGroups || []).filter((g) => g.status !== 'done').map((g) => g.key)); renderPick(); });
+  $('#pickNone').addEventListener('click', () => { S.pickSel = new Set(); renderPick(); });
+  $('#pickList').addEventListener('change', (e) => {
+    const k = e.target.dataset && e.target.dataset.key;
+    if (!k) return;
+    if (e.target.checked) S.pickSel.add(k); else S.pickSel.delete(k);
+    renderPick();
+  });
   $('#profSave').addEventListener('click', onProfileSave);
   $('#profName').addEventListener('keydown', (e) => { if (e.key === 'Enter') onProfileSave(); });
   $('#profList').addEventListener('click', onProfileClick);
@@ -1848,6 +2459,46 @@ function bind() {
     renderHomes();
     $('#homeGrid').scrollTop = top;
   });
+  $('#sleeveClear').addEventListener('click', () => { S.sleeveSel = []; renderSleeves(); saveSleeves(); });
+  $('#sleeveSearch').addEventListener('input', renderSleeves);
+  $('#sleeveAnimOnly').addEventListener('change', renderSleeves);
+  $('#sleeveGen').addEventListener('change', renderSleeves);
+  $('#sleeve1Import').addEventListener('click', async () => {
+    try { onState(await api('/api/sleeve1/import', {})); } catch (e) { fail(e); }
+  });
+  $('#sleeveSlotA').addEventListener('click', () => { S.sleevePick.slot = 'a'; renderSleeves(); });
+  $('#sleeveSlotB').addEventListener('click', () => { S.sleevePick.slot = 'b'; renderSleeves(); });
+  $('#sleeveAdd').addEventListener('click', () => {
+    const { b } = S.sleevePick;
+    const a = S.sleevePick.a.filter((x) => x !== b);
+    if (!a.length || !b) return;
+    S.sleeveSel = S.sleeveSel.filter((p) => !a.includes(p.target)).concat(a.map((t) => ({ target: t, source: b })));
+    S.sleevePick = { a: [], b: '', slot: 'a' };
+    renderSleeves();
+    saveSleeves();
+  });
+  $('#sleevePairs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-del]');
+    if (!b) return;
+    S.sleeveSel.splice(Number(b.dataset.del), 1);
+    renderSleeves();
+    saveSleeves();
+  });
+  $('#sleeveGrid').addEventListener('click', (e) => {
+    const t = e.target.closest('.home-tile');
+    if (!t || t.disabled) return;
+    const pk = S.sleevePick, id = t.dataset.id;
+    if (pk.slot === 'a' && id.startsWith('c1_')) {
+      // 一代卡背游戏里装备不了，只能当「想显示成」
+      pk.b = id;
+      if (pk.a.length) pk.slot = 'b';
+      toast('info', '一代卡背只能选在「想显示成」', '「我装备的」要选你在二代里装备的卡背');
+    } else if (pk.slot === 'a') pk.a = pk.a.includes(id) ? pk.a.filter((x) => x !== id) : pk.a.concat([id]);
+    else pk.b = id;
+    const top = $('#sleeveGrid').scrollTop;
+    renderSleeves();
+    $('#sleeveGrid').scrollTop = top;
+  });
   $('#btnDiag').addEventListener('click', openDiag);
   $('#diagClose').addEventListener('click', () => { $('#diagOverlay').hidden = true; });
   $('#diagCopy').addEventListener('click', () => {
@@ -1865,6 +2516,7 @@ function bind() {
   });
   $('#classicClear').addEventListener('click', () => { S.classicSel = []; renderClassic(); saveClassic(); });
   $('#classicSearch').addEventListener('input', renderClassic);
+  $('#classicFrameOnly').addEventListener('change', () => { S.classicPick.slot = 'a'; renderClassic(); });
   $('#classicClass').addEventListener('change', () => { S.classicPick.slot = 'b'; renderClassic(); });
   $('#classicSlotA').addEventListener('click', () => { S.classicPick.slot = 'a'; $('#classicSearch').value = ''; renderClassic(); });
   $('#classicSlotB').addEventListener('click', () => { S.classicPick.slot = 'b'; $('#classicSearch').value = ''; renderClassic(); });
@@ -1897,6 +2549,154 @@ function bind() {
   $('#faceSearch').addEventListener('input', renderFaceGrid);
   $('#faceClass').addEventListener('change', renderFaceGrid);
   $('#faceToken').addEventListener('change', renderFaceGrid);
+  $('#ccSearch').addEventListener('input', renderCustomCardGrid);
+  $('#ccClass').addEventListener('change', renderCustomCardGrid);
+  $('#ccToken').addEventListener('change', renderCustomCardGrid);
+  $('#ccOnlySet').addEventListener('change', renderCustomCardGrid);
+  $('#ccGrid').addEventListener('click', (e) => {
+    const t = e.target.closest('.face-tile');
+    if (!t) return;
+    S.ccCid = Number(t.dataset.id);
+    renderCustomCardGrid();
+    renderCustomCardPairs();
+    renderCustomCardEditor();
+  });
+  $('#ccPairs').addEventListener('click', async (e) => {
+    const del = e.target.closest('[data-cc-del]');
+    if (del) {
+      e.stopPropagation();
+      try {
+        onState(await api('/api/custom_cards', { action: 'remove', cid: Number(del.dataset.ccDel) }));
+        renderCustomCardGrid();
+      } catch (err) { fail(err); }
+      return;
+    }
+    const p = e.target.closest('[data-cc-pick]');
+    if (p) {
+      S.ccCid = Number(p.dataset.ccPick);
+      renderCustomCardGrid();
+      renderCustomCardPairs();
+      renderCustomCardEditor();
+    }
+  });
+  $('#ccPickNorm').addEventListener('click', () => $('#ccFileNorm').click());
+  $('#ccPickEvo').addEventListener('click', () => $('#ccFileEvo').click());
+  $('#ccFileNorm').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0]; e.target.value = '';
+    await uploadCustomCardImage(f, 'normal');
+  });
+  $('#ccFileEvo').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0]; e.target.value = '';
+    await uploadCustomCardImage(f, 'evo');
+  });
+  $('#ccFit').addEventListener('change', async () => {
+    if (!S.ccCid || !((S.state && S.state.customCards || {})[String(S.ccCid)])) { renderCustomCardEditor(); return; }
+    try {
+      onState(await api('/api/custom_cards', { action: 'update', cid: S.ccCid, fit: $('#ccFit').value }));
+      renderCustomCardEditor();
+    } catch (err) { fail(err); }
+  });
+  $('#ccEvoSame').addEventListener('change', async () => {
+    if (!S.ccCid || !((S.state && S.state.customCards || {})[String(S.ccCid)])) { renderCustomCardEditor(); return; }
+    try {
+      onState(await api('/api/custom_cards', { action: 'update', cid: S.ccCid, evoSame: $('#ccEvoSame').checked }));
+      renderCustomCardEditor();
+    } catch (err) { fail(err); }
+  });
+  $('#ccClearEvo').addEventListener('click', async () => {
+    if (!S.ccCid) return;
+    try {
+      onState(await api('/api/custom_cards', { action: 'update', cid: S.ccCid, clearSlot: 'evo' }));
+      renderCustomCardEditor();
+    } catch (err) { fail(err); }
+  });
+  $('#ccRemoveCard').addEventListener('click', async () => {
+    if (!S.ccCid) return;
+    try {
+      onState(await api('/api/custom_cards', { action: 'remove', cid: S.ccCid }));
+      renderCustomCardGrid();
+      renderCustomCardEditor();
+    } catch (err) { fail(err); }
+  });
+  $('#ccClearAll').addEventListener('click', async () => {
+    if (!Object.keys((S.state && S.state.customCards) || {}).length) return;
+    try {
+      onState(await api('/api/custom_cards', { action: 'clear' }));
+      renderCustomCardGrid();
+      renderCustomCardEditor();
+    } catch (err) { fail(err); }
+  });
+  if (IN_APP && $('#modImportDir')) $('#modImportDir').hidden = true;
+  $('#modImportDir').addEventListener('click', () => importThirdMod({ mode: 'folder' }));
+  $('#modImportFile').addEventListener('click', () => {
+    if (window.SvApp) $('#modFileUp').click();
+    else importThirdMod({ mode: 'file' });
+  });
+  $('#modFileUp').addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    const data = await new Promise((ok, bad) => {
+      const r = new FileReader();
+      r.onload = () => ok(r.result);
+      r.onerror = () => bad(new Error('读取文件失败'));
+      r.readAsDataURL(f);
+    }).catch((err) => { fail(err); return null; });
+    if (data) importThirdMod({ name: f.name, data });
+  });
+  $('#modSlotA').addEventListener('click', () => { S.modPick.slot = 'a'; renderModsPane(); });
+  $('#modSlotB').addEventListener('click', () => { S.modPick.slot = 'b'; renderModsPane(); });
+  $('#modTargetSearch').addEventListener('input', renderModsPane);
+  $('#modLib').addEventListener('click', async (e) => {
+    const ren = e.target.closest('[data-mod-ren]');
+    if (ren) {
+      e.stopPropagation();
+      const id = ren.dataset.modRen;
+      const cur = ((S.state && S.state.mods) || []).find((x) => x.id === id);
+      const nn = prompt('给这个第三方 Mod 起个新名字：', cur ? cur.name : '');
+      if (nn && nn.trim()) {
+        try { onState(await api('/api/mods/act', { action: 'rename', modId: id, name: nn.trim() })); } catch (err) { fail(err); }
+      }
+      return;
+    }
+    const rm = e.target.closest('[data-mod-rm]');
+    if (rm) {
+      e.stopPropagation();
+      const id = rm.dataset.modRm;
+      if (!confirm('删除这个已导入的第三方 Mod？')) return;
+      try {
+        if (S.modPick && S.modPick.b === id) S.modPick.b = '';
+        onState(await api('/api/mods/act', { action: 'delete', modId: id }));
+      } catch (err) { fail(err); }
+      return;
+    }
+    const card = e.target.closest('.mod-card');
+    if (card) { S.modPick.b = card.dataset.modId; renderModsPane(); }
+  });
+  $('#modTargetGrid').addEventListener('click', (e) => {
+    const t = e.target.closest('.face-tile');
+    if (!t) return;
+    S.modPick.a = t.dataset.id;
+    renderModsPane();
+  });
+  $('#modAdd').addEventListener('click', async () => {
+    const pk = S.modPick || {};
+    if (!pk.a || !pk.b) return;
+    const plan = ((S.state && S.state.modPlan) || []).filter((p) => p.target !== pk.a).concat([{ target: pk.a, modId: pk.b, parts: null }]);
+    try {
+      onState(await api('/api/mods/plan', { items: plan }));
+      toast('ok', '已加入替换方案', '点右边的「一键替换」即可写入游戏。');
+    } catch (err) { fail(err); }
+  });
+  $('#modPairs').addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-md-del]');
+    if (!b) return;
+    const plan = ((S.state && S.state.modPlan) || []).slice();
+    plan.splice(Number(b.dataset.mdDel), 1);
+    try { onState(await api('/api/mods/plan', { items: plan })); } catch (err) { fail(err); }
+  });
+  $('#modClearPlan').addEventListener('click', async () => {
+    try { onState(await api('/api/mods/plan', { items: [] })); } catch (err) { fail(err); }
+  });
   $('#faceBoth').addEventListener('change', renderFacePick);
   $('#faceSlotA').addEventListener('click', () => { S.facePick.slot = 'a'; renderFacePick(); });
   $('#faceSlotB').addEventListener('click', () => { S.facePick.slot = 'b'; renderFacePick(); });
@@ -1930,9 +2730,24 @@ function bind() {
     renderFacePick();
   });
   $('#styleClear').addEventListener('click', () => { S.styleSel = {}; renderStyles(); saveStyles(); });
+  $('#styleGoldFrame').addEventListener('change', saveStyles);
   $('#styleSearch').addEventListener('input', renderStyles);
   $('#styleOnlySel').addEventListener('change', renderStyles);
   $('#styleVoiceAll').addEventListener('change', () => { const t = $('#styleList').scrollTop; renderStyles(); $('#styleList').scrollTop = t; saveStyles(); });
+  $('#nameSearch').addEventListener('input', renderNames);
+  $('#nameList').addEventListener('change', (e) => {
+    const inp = e.target.closest('input.name-input');
+    if (!inp) return;
+    const id = inp.dataset.id, v = inp.value.trim();
+    if (v) S.names[id] = v; else delete S.names[id];
+    queueSaveNames();
+    renderNameDot({ names: S.names, namesApplied: (S.state && S.state.namesApplied) || {} });
+  });
+  $('#nameList').addEventListener('input', (e) => {
+    const inp = e.target.closest('input.name-input');
+    if (inp) inp.classList.toggle('changed', inp.value.trim() !== inp.placeholder);
+  });
+  $('#nameClear').addEventListener('click', () => { S.names = {}; renderNames(); saveNames(); });
   $('#styleList').addEventListener('click', (e) => {
     const v = e.target.closest('.voice-btn');
     if (v) {
@@ -1954,6 +2769,21 @@ function bind() {
     saveStyles();
   });
   $('#cardClear').addEventListener('click', () => { S.cardSel = new Set(); renderCards(); saveCards(); });
+  $('#foilEnable').addEventListener('change', (e) => {
+    if (e.target.checked) {
+      const sc = S.foilLast && S.foilLast.length ? S.foilLast : ['battle'];
+      saveFoilScenes(sc);
+    } else {
+      const cur = $$('#foilScenesWrap input[name="foilScene"]:checked').map((cb) => cb.value);
+      if (cur.length) S.foilLast = cur;
+      saveFoilScenes([]);
+    }
+  });
+  $('#foilScenesWrap').addEventListener('change', () => {
+    const cur = $$('#foilScenesWrap input[name="foilScene"]:checked').map((cb) => cb.value);
+    if (cur.length) S.foilLast = cur;
+    saveFoilScenes(cur);
+  });
   $('#cardSearch').addEventListener('input', renderCards);
   $('#cardList').addEventListener('click', (e) => {
     const b = e.target.closest('.quiet-btn');
@@ -1991,6 +2821,7 @@ function bind() {
   $('#btnLog').addEventListener('click', () => toggleLog());
   $('#logClose').addEventListener('click', () => toggleLog(false));
   $('#showDebug').addEventListener('change', renderLogs);
+  $('#btnLogExport').addEventListener('click', exportRecentLogs);
   $('#dirChip').addEventListener('click', () => openDir(false));
   $('#dirCancel').addEventListener('click', closeDir);
   $('#dirUse').addEventListener('click', () => useDir($('#dirInput').value));
@@ -2038,3 +2869,98 @@ try {
 setActive('a');
 renderSkeleton();
 poll();
+
+/* ================= 乐园小人（3D 小人部件模型替换） ================= */
+const AVATAR = { slots: [], costumes: [], list: [], thumbs: {}, pickSrc: '', pickDst: '' };
+const avatarCostume = (id) => AVATAR.costumes.find((c) => c.id === String(id));
+const avatarName = (id) => { const c = avatarCostume(id); return c ? c.name : String(id); };
+// 卡片和列表里只显示角色名：「变身套装（阿尔贝尔）」→「阿尔贝尔」；未上架的显示模型名
+const avatarShort = (id) => {
+  const c = avatarCostume(id);
+  if (!c) return String(id);
+  if (c.hidden) return c.model;
+  return c.name.replace(/^变身套装[（【]?/, '').replace(/[）】]$/, '') || c.name;
+};
+function avatarRender() {
+  const box = $('#avatarList');
+  if (!box) return;
+  const lab = (slot) => slot === 'costume' ? '变身套装' : ((AVATAR.slots.find((x) => x.slot === slot) || {}).label || slot);
+  const nm = (slot, v) => esc(slot === 'costume' ? avatarShort(v) : v);
+  box.innerHTML = AVATAR.list.length ? AVATAR.list.map(([slot, src, dst], i) =>
+    `<div class="home-pair"><span>${lab(slot)}：<b>${nm(slot, src)}</b></span><svg class="ico home-arrow"><use href="#i-arrow"/></svg><span><b>${nm(slot, dst)}</b></span><button type="button" class="btn btn-ghost btn-sm" data-i="${i}">删除</button></div>`).join('')
+    : '<p class="dialog-sub">还没有替换。选好两套后点「加入」。</p>';
+  box.querySelectorAll('button[data-i]').forEach((b) => b.addEventListener('click', async () => {
+    AVATAR.list.splice(+b.dataset.i, 1);
+    avatarRender();
+    try { onState(await api('/api/avatar', { list: AVATAR.list })); } catch (e) { fail(e); }
+  }));
+}
+function avatarThumb(c, on) {
+  const img = c.thumb ? `<img src="${c.thumb}" alt="" loading="lazy">` : '<div class="avatar-noimg">无预览</div>';
+  const short = avatarShort(c.id);
+  return `<div class="avatar-thumb${on ? ' on' : ''}${c.hidden ? ' hidden-costume' : ''}" data-id="${c.id}" title="${esc(c.name)}（${esc(c.model)}，${c.colors} 种配色）">${img}<span>${esc(short)}</span>${c.hidden ? '<i>未上架</i>' : ''}</div>`;
+}
+async function avatarInit() {
+  const sel = $('#avatarSlot'), src = $('#avatarSrc'), dst = $('#avatarDst');
+  if (!sel || !src || !dst) return;
+  try {
+    const d = await api('/api/avatar');
+    AVATAR.slots = d.slots || [];
+    AVATAR.costumes = d.costumes || [];
+    AVATAR.thumbs = d.thumbs || {};
+    AVATAR.list = (d.list || []).map((x) => [x[0], x[1], x[2]]);
+  } catch (e) { fail(e); return; }
+  const paintGrids = () => {
+    const cs = AVATAR.costumes;
+    if (!cs.length) {
+      $('#avatarSrcGrid').innerHTML = '<p class="dialog-sub">读不到变身套装（游戏目录没找到或主数据读取失败）。</p>';
+      $('#avatarDstGrid').innerHTML = '';
+      return;
+    }
+    if (!avatarCostume(AVATAR.pickSrc)) AVATAR.pickSrc = cs[0].id;
+    if (!avatarCostume(AVATAR.pickDst)) AVATAR.pickDst = (cs[1] || cs[0]).id;
+    $('#avatarSrcGrid').innerHTML = cs.map((c) => avatarThumb(c, c.id === AVATAR.pickSrc)).join('');
+    $('#avatarDstGrid').innerHTML = cs.map((c) => avatarThumb(c, c.id === AVATAR.pickDst)).join('');
+    $('#avatarSrcGrid').querySelectorAll('.avatar-thumb').forEach((el) => el.addEventListener('click', () => {
+      AVATAR.pickSrc = el.dataset.id; paintGrids();
+    }));
+    $('#avatarDstGrid').querySelectorAll('.avatar-thumb').forEach((el) => el.addEventListener('click', () => {
+      AVATAR.pickDst = el.dataset.id; paintGrids();
+    }));
+    const cA = avatarCostume(AVATAR.pickSrc), cB = avatarCostume(AVATAR.pickDst);
+    const fewer = cA && cB && cB.colors < cA.colors
+      ? `<br><span class="warn-text">注意：原来的有 ${cA.colors} 种配色，要显示成的只有 ${cB.colors} 种。游戏里穿第 ${cB.colors + 1} 种及以后的配色时找不到贴图，小人会全白，请在乐园衣柜里换成前 ${cB.colors} 种配色。</span>` : '';
+    $('#avatarPickText').innerHTML = `<b>${esc(avatarShort(AVATAR.pickSrc))}</b> 显示成 <b>${esc(avatarShort(AVATAR.pickDst))}</b>${fewer}`;
+  };
+  paintGrids();
+  // 其它部位（按模型名换，和以前一样）
+  sel.innerHTML = AVATAR.slots.map((s) => `<option value="${s.slot}">${s.label}（${s.models.length}）</option>`).join('');
+  const cur = () => (AVATAR.slots.find((x) => x.slot === sel.value) || {});
+  const fill = () => {
+    const s = cur();
+    const opt = (m) => `<option value="${esc(m)}">${esc(m)}</option>`;
+    src.innerHTML = (s.models || []).map(opt).join('');
+    dst.innerHTML = (s.models || []).map(opt).join('');
+    if (dst.options.length > 1) dst.selectedIndex = 1;
+  };
+  fill();
+  sel.addEventListener('change', fill);
+  const add = async (slot, a, b) => {
+    if (!slot || !a || !b) return;
+    if (a === b) { toast('warn', '乐园小人', '原来的和要显示成的不能一样。'); return; }
+    // 同一部位同一个原来的只保留最新的一条
+    AVATAR.list = AVATAR.list.filter(([s, x]) => !(s === slot && x === a));
+    AVATAR.list.push([slot, a, b]);
+    avatarRender();
+    try { onState(await api('/api/avatar', { list: AVATAR.list })); toast('ok', '乐园小人', '已加入，点右边的「一键替换」生效。'); } catch (e) { fail(e); }
+  };
+  $('#avatarAdd').addEventListener('click', () => add('costume', AVATAR.pickSrc, AVATAR.pickDst));
+  $('#avatarPartAdd').addEventListener('click', () => add(sel.value, src.value, dst.value));
+  $('#avatarClear').addEventListener('click', async () => {
+    AVATAR.list = [];
+    avatarRender();
+    try { onState(await api('/api/avatar', { list: AVATAR.list })); } catch (e) { fail(e); }
+  });
+  avatarRender();
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', avatarInit); else avatarInit();

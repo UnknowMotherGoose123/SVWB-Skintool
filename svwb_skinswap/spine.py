@@ -570,6 +570,43 @@ def _skip_animation(r):
     return r.varint()                                      # 事件帧数（由调用方处理）
 
 
+def voice_events(data):
+    """读出 4.2 二进制骨骼的事件定义和每个动画里的事件关键帧（二代主战者的语音靠这些事件触发：
+    动画播到某处发出 1_JP/dx_btl_<ID>_03_1_jpn 这类事件，游戏再播放对应的 Wwise 语音）。
+    返回 (defs, per_anim)：defs = [{name, int, float, string, audio, volume, balance}]，
+    per_anim = {动画名: [{time, name, int, float, string, volume?, balance?}]}。"""
+    sk = Skel(data)
+    b = sk.data
+
+    def f32(r):
+        v = struct.unpack_from('>f', b, r.p)[0]
+        r.p += 4
+        return v
+    r = _R(b, sk.skins_end)
+    defs = []
+    for _ in range(r.varint()):
+        d = {'name': r.string(), 'int': r.varint(), 'float': f32(r), 'string': r.string(), 'audio': r.string()}
+        if d['audio'] is not None:
+            d['volume'], d['balance'] = f32(r), f32(r)
+        defs.append(d)
+    per = {}
+    r = _R(b, sk.anim_pos)
+    for _ in range(r.varint()):
+        name = r.string()
+        n = _skip_animation(r)
+        keys = []
+        for _ in range(n):
+            k = {'time': f32(r)}
+            ei = r.varint()
+            k['name'] = defs[ei]['name']
+            k['int'], k['float'], k['string'] = r.varint(), f32(r), r.string()
+            if defs[ei]['audio'] is not None:
+                k['volume'], k['balance'] = f32(r), f32(r)
+            keys.append(k)
+        per[name] = keys
+    return defs, per
+
+
 def parse_animations(sk):
     """返回 [(名字, 起点, 终点)]，起点是名字字符串的位置。要求正好读到文件末尾。"""
     r = _R(sk.data, sk.anim_pos)

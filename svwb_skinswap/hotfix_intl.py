@@ -503,10 +503,12 @@ def _game_running(data_dir):
         return False
 
 
-def apply(data_dir, card=True, home=False):
+def apply(data_dir, card=True, home=False, frame_gold=False, foil_scenes=()):
     """给 GameAssembly.dll 打异画/主页语音补丁（已打过的不动）。
 
-    返回 (记录 {路径: [...]}, 认不出的 [(路径, 原因)])。"""
+    返回 (记录 {路径: [...]}, 认不出的 [(路径, 原因)], 跳过的 [])——和国服 hotfix.apply 一样三个值
+    （2026-12-04 之前只返回两个，国际服用了卡面异画/主页语音时「一键替换」直接报错中断）。
+    暗金卡框的战场修复和普卡显示为闪卡国际服还没有对应补丁，core 那边已经不让它们生效，这里忽略。"""
     rec, bad = {}, []
     sts = status(data_dir)
     if sts and (card or home) and _game_running(data_dir):
@@ -530,7 +532,7 @@ def apply(data_dir, card=True, home=False):
         _write_at(p, [(off, new) for off, orig, new in todo])
         rec[p] = [{'off': off, 'orig': orig.hex(), 'new': new.hex()}
                   for off, orig, new in todo]
-    return rec, bad
+    return rec, bad, []
 
 
 def revert(rec):

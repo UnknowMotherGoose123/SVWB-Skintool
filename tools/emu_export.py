@@ -224,10 +224,19 @@ def classic_manifest(adb, serial, files):
             pass
 
 
-# 这次要补的文件（相对 files/wizard1_d/；a/ 下是资源包，v/ 下是语音），shell 通配符
-WANTS = ('a/ui_chr*.unity3d', 'v/vo_0[4-8]001_*.acb', 'v/vo_500405_*.acb')
-WANT_DESC = '初代 4～8 号主战者和月影的语音、赛马娘的模型'
-WHAT = '一代主战者补充'
+# 这次要补的文件（相对 files/wizard1_d/；a/ 下是资源包，v/ 下是语音，s/ 下是音效），shell 通配符
+# 2026-12-01：画面上的专属进化资源（effect_skn_class_*、进化后形态立绘、赛马娘 3D 模型）之前都导出过了，
+# 还缺豪华皮肤（3301 起）进化时的专属音效 se_<编号>_000_evo，以及赛马娘的专属战场框 encampment_uma
+# 2026-12-01 第二次：巴巴洛丝（4602）的全部资源（查进化少的那个音效），所有名字带 evo/evol 的音效和特效
+# （通用的主战者进化音效 se_btl_other_evo_1 等），豪华皮肤的专属进化特效，以及一代卡组横幅 ui_btn_deck_*
+# 2026-12-01 第三次：进化特效引用的公共特效贴图/材质包 effect_ef_*（605 个）和场景贴图包 effect_sp_*（159 个）。
+# 赛马娘（如东海帝王 3602）独立的进化特效包没带贴图，要从这里取；豪华皮肤的专属进化特效同理
+# 2026-12-01 第五次：一代卡背（换皮工具加「卡背替换」）：卡背本体 card_sleeve_*（贴图、材质、遮罩、动态卡背，约 420MB）、
+# 卡背主数据 master_sleeve_*、卡背名字/分类/系列文本
+WANTS = ('a/card_sleeve_*', 'a/master_sleeve_*', 'a/master_sleevenametext*', 'a/master_sleevecategorytext*',
+         'a/master_sleeveseriestext*')
+WANT_DESC = '一代卡背（卡背本体、卡背主数据和名字表）'
+WHAT = '一代卡背'
 
 
 def want_key(key):
@@ -247,7 +256,7 @@ def pick_classic(files, kv):
             continue
         rel = p.split(CLASSIC_DIR, 1)[1]
         base = rel.rsplit('/', 1)[-1]
-        key = by_hash.get(base) or (rel if rel.startswith('v/') else base)
+        key = by_hash.get(base) or (rel if rel.startswith(('v/', 's/')) else base)
         if want_key(key):
             picked.append((p, s))
     return picked, [], 1
@@ -358,6 +367,7 @@ def export(adb, serial, c, out_dir):
         if files:
             out(f'  在 {base} 下直接找到 {len(files)} 个要补的文件')
             break
+    files = list(dict.fromkeys(files))               # 几个通配符会匹配到同一个文件，去重
     direct = bool(files)
     if not files:
         out('  直接没找到，改为列出全部文件、按资源索引查找（要几分钟）…')

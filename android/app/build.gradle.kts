@@ -20,8 +20,8 @@ android {
         applicationId = "io.github.svtoolbox"
         minSdk = 24
         targetSdk = 36
-        versionCode = 5
-        versionName = "2.3.5"          // 和电脑版工具箱同一个版本号
+        versionCode = 6
+        versionName = "2.3.6"          // 和电脑版工具箱同一个版本号
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -89,6 +89,11 @@ val syncPcCode by tasks.registering(Sync::class) {
     from("../../svwb_skinswap") {
         include("*.py")
         include("web/**")
+        include("data/classic_bg.zip")
+        include("data/classic_pfx.zip")
+        include("data/classic_frames.zip")
+        include("data/wb_fx.zip")
+        include("data/packed_codebooks_aoTuV_603.bin")
     }
     into(layout.buildDirectory.dir("pysrc/svwb_skinswap"))
 }
@@ -114,6 +119,7 @@ chaquopy {
             install("brotli")
             install("lz4")
             install("pillow")
+            install("numpy")
             install("chaquopy-libjpeg")     // pillow 的本地依赖（加了 --no-deps 要手动列出）
             install("chaquopy-freetype")
         }

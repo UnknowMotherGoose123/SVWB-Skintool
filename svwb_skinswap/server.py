@@ -22,15 +22,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import fps, fps_intl, updates
 from . import classic
+from . import sleeve1
+from . import thirdmod
 from . import gamefs
 from . import hotfix
-from .core import SkinSwapper, detect_game_dirs, find_persistent, game_running, norm_faces, norm_styles, swap_list, swap_record, PART_KEYS
+from .core import (
+    SkinSwapper, detect_game_dirs, find_persistent, game_running,
+    norm_faces, norm_styles, norm_parts, norm_custom_cards, custom_cards_sig, norm_foil_scenes,
+    FOIL_SCENE_LABELS, swap_list, swap_record, PART_KEYS, SLEEVE_PARTS,
+)
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗工具箱'
-VERSION = '2.3.5'
-# 一代主战者（怀旧服）功能：语音还没修好，2026-11-30 用户要求先隐藏入口（界面里的选项卡和主页那一栏也隐藏了）
-CLASSIC_ENABLED = False
+VERSION = '2.3.6'
+# 一代主战者（怀旧服）功能：发版默认隐藏入口；用户自用版需要打开（当前安装的 exe 里是 True）
+CLASSIC_ENABLED = True
 PREFERRED_PORT = 47321
 CLS_RANK = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 99: 8, 0: 9}
 # 显式指定 MIME，避免 Windows 注册表把 .js/.css 映射错导致页面加载失败
@@ -83,6 +89,47 @@ def pick_data_dir():
     return portable
 
 
+def _free_gb(path):
+    try:
+        import shutil
+        return shutil.disk_usage(path).free / 2 ** 30
+    except OSError:
+        return None
+
+
+def _drive_of(path):
+    d = os.path.splitdrive(os.path.abspath(path))[0]
+    return f'{d.rstrip(":")} 盘' if d else path
+
+
+LOW_SPACE_GB = 2.0          # 临时目录 / 数据目录所在盘剩余空间低于这个就在界面顶部提示
+
+
+def check_components():
+    """真正调用一次用到的原生组件。单文件 exe 每次启动都把它们解压到临时目录，C 盘满了会解压不全，
+    之后替换时一堆「No module named 'etcpak._etcpak_none'」（2026-12-04 用户朋友的日志：87 项全部失败）。
+    返回有问题的组件说明列表。"""
+    bad = []
+    try:
+        from PIL import Image
+        from .texfit import encode_image
+        encode_image(Image.new('RGBA', (4, 4)), 12)          # DXT5 → etcpak
+    except Exception as ex:
+        bad.append(f'贴图编码（{ex}）')
+    try:
+        import xxhash
+        xxhash.xxh64(b'x').intdigest()
+    except Exception as ex:
+        bad.append(f'xxhash（{ex}）')
+    try:
+        import numpy
+        import numpy.fft
+        numpy.fft.rfft(numpy.zeros(8))
+    except Exception as ex:
+        bad.append(f'numpy（{ex}）')
+    return bad
+
+
 # ======================================================================= backend
 class ApiError(Exception):
     def __init__(self, msg, status=400):
@@ -109,14 +156,16 @@ class Backend:
         self.task = None
         self.result = None
         self.result_seq = 0
-        self.logs = deque(maxlen=600)
+        self.logs = deque(maxlen=1500)
         self.log_seq = 0
+        self.log_file = os.path.join(self.data_dir, 'recent.log')
         self.running = None
         self.img_locks = {}
         self.prewarm = {'done': 0, 'total': 0}
         self.demo_applied = []
         self.health = None          # 最近一次检查：{'need': bool, 'reason': str, 'time': ts}
         self.meta_info = None       # 资源索引是否被游戏重置：{'broken','needGb','canRestore'}
+        self.env_problem = None     # 运行环境的问题（组件没解压全、磁盘快满）：{'level','text'}，界面顶部提示
         self.last_seen = time.time()
         self.bye_at = None
         self.quit_event = threading.Event()
@@ -134,6 +183,8 @@ class Backend:
         except Exception:
             self.launcher = None
         self.whats_new = None       # 刚升级过：这次要弹出的更新公告
+        if not demo and os.name == 'nt':
+            threading.Thread(target=self._check_env, daemon=True).start()
         threading.Thread(target=self._watch_game, daemon=True).start()
         if not demo:
             t = threading.Timer(3.0, lambda: self.check_app_update(auto=True))
@@ -203,14 +254,71 @@ class Backend:
             json.dump(self.cfg, fp, ensure_ascii=False, indent=1)
         os.replace(tmp, self.cfg_path)
 
+    def _append_log_file(self, line):
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+            if os.path.exists(self.log_file) and os.path.getsize(self.log_file) > 2 * 1024 * 1024:
+                prev = self.log_file + '.old'
+                try:
+                    os.replace(self.log_file, prev)
+                except OSError:
+                    pass
+            with open(self.log_file, 'a', encoding='utf-8') as fp:
+                fp.write(line + '\n')
+        except OSError:
+            pass
+
     def log(self, text, level='info'):
+        ts = time.strftime('%H:%M:%S')
+        full_ts = time.strftime('%Y-%m-%d %H:%M:%S')
         with self.lock:
             self.log_seq += 1
-            self.logs.append({'seq': self.log_seq, 't': time.strftime('%H:%M:%S'), 'level': level, 'text': text})
+            self.logs.append({'seq': self.log_seq, 't': ts, 'level': level, 'text': text})
+            self._append_log_file(f'[{full_ts}] [{level}] {text}')
         try:
             print(f'[{level}] {text}', flush=True)
         except Exception:
             pass
+
+    def export_logs(self):
+        """导出最近日志文本（包含环境摘要、当前会话内存日志与磁盘历史日志尾部）。"""
+        import platform
+        with self.lock:
+            mem = list(self.logs)
+            game_dir = self.cfg.get('game_dir') or ''
+            sw = self.sw
+            applied = len(sw.state.get('applied') or []) if sw else 0
+            swaps = len(self.cfg.get('swaps') or [])
+            last_stats = dict(getattr(sw, 'last_stats', None) or {}) if sw else {}
+        hdr = [
+            f'=== {APP_NAME} v{VERSION} 日志导出 ===',
+            f'导出时间: {time.strftime("%Y-%m-%d %H:%M:%S")}',
+            f'系统平台: {platform.platform()} ({os.name})',
+            f'数据目录: {self.data_dir}',
+            f'游戏目录: {game_dir or "（未设置）"}',
+            f'方案统计: 待应用换皮 {swaps} 组 / 已应用 {applied} 组',
+        ]
+        if last_stats:
+            hdr.append(f'最近一次替换统计: {json.dumps(last_stats, ensure_ascii=False)}')
+        parts = ['\n'.join(hdr)]
+        hist_lines = []
+        for p in (self.log_file + '.old', self.log_file, os.path.join(self.data_dir, 'app.log')):
+            if os.path.isfile(p):
+                try:
+                    with open(p, 'r', encoding='utf-8', errors='replace') as fp:
+                        tail = deque(fp, maxlen=1200)
+                    if tail:
+                        hist_lines.append(f'--- 文件 {os.path.basename(p)} (最近 {len(tail)} 行) ---')
+                        hist_lines.extend(line.rstrip('\r\n') for line in tail)
+                except OSError:
+                    pass
+        if hist_lines:
+            parts.append('\n'.join(hist_lines))
+        mem_lines = ['--- 当前会话日志 ---'] + [
+            f'[{x["t"]}] [{x["level"]}] {x["text"]}' for x in mem
+        ]
+        parts.append('\n'.join(mem_lines))
+        return '\n\n'.join(parts) + '\n'
 
     def _watch_game(self):
         while not self.quit_event.is_set():
@@ -245,7 +353,7 @@ class Backend:
         homes = {a for a, _ in self._home_pairs()}
         out = []
         for a, b, parts in swap_list(self._applied_all()):
-            if parts == ('home',):
+            if parts in (('home',), SLEEVE_PARTS) or str(b).startswith(thirdmod.MOD_PREFIX):
                 continue
             if a in homes and (a, b) in plan:
                 parts = plan[(a, b)]
@@ -254,6 +362,19 @@ class Backend:
 
     def _home_applied(self):
         return [[a, b] for a, b, parts in swap_list(self._applied_all()) if parts == ('home',)]
+
+    def _sleeve_pairs(self):
+        """卡背替换方案 [(目标卡背, 来源卡背)]（cfg['sleeves']）。"""
+        out, seen = [], set()
+        for x in self.cfg.get('sleeves') or []:
+            a, b = str(x[0]), str(x[1])
+            if a and b and a != b and a not in seen:
+                seen.add(a)
+                out.append((a, b))
+        return out
+
+    def _sleeve_applied(self):
+        return [[a, b] for a, b, parts in swap_list(self._applied_all()) if parts == SLEEVE_PARTS]
 
     def _home_pairs(self):
         out, seen = [], set()
@@ -264,20 +385,81 @@ class Backend:
                 out.append((a, b))
         return out
 
+    def _mods_dir(self):
+        return os.path.join(self.data_dir, 'mods')
+
+    def _mods_plan(self):
+        """第三方 Mod 方案 [(目标皮肤 ID, mod_id, parts_tuple_or_None)]。"""
+        out, seen = [], set()
+        mdir = self._mods_dir()
+        for x in self.cfg.get('mods') or []:
+            try:
+                a = str(x.get('target', '') if isinstance(x, dict) else x[0])
+                mid = thirdmod.norm_mod_id(x.get('modId', '') if isinstance(x, dict) else x[1])
+                raw_p = x.get('parts') if isinstance(x, dict) else (x[2] if len(x) > 2 else None)
+            except (IndexError, TypeError, AttributeError):
+                continue
+            if not a or not mid or a in seen or not thirdmod.load_mod(mdir, mid):
+                continue
+            seen.add(a)
+            out.append((a, mid, norm_parts(raw_p)))
+        return out
+
+    def _mods_applied(self):
+        return [
+            {'target': a, 'modId': str(b)[len(thirdmod.MOD_PREFIX):], 'parts': list(parts) if parts else None}
+            for a, b, parts in swap_list(self._applied_all())
+            if str(b).startswith(thirdmod.MOD_PREFIX)
+        ]
+
+    def _mod_name(self, mod_id):
+        m = thirdmod.load_mod(self._mods_dir(), mod_id)
+        return m['name'] if m else str(mod_id)
+
+    def mods_payload(self):
+        mdir = self._mods_dir()
+        items = []
+        for m in thirdmod.list_mods(mdir):
+            items.append({
+                'id': m['id'],
+                'name': m['name'],
+                'origId': m['orig_id'],
+                'origName': self._name(m['orig_id']) if m.get('orig_id') else '',
+                'cats': m.get('cats') or {},
+                'assetCount': m.get('asset_count', 0),
+                'unmatchedCount': m.get('unmatched_count', 0),
+                'unmatched': m.get('unmatched') or [],
+                'thumbUrl': f'/img/mod/{m["id"]}' if m.get('thumb') else '',
+                'made': m.get('made', ''),
+            })
+        return {'mods': items}
+
     def _engine_swaps(self):
-        """交给替换引擎的完整方案：主战者换皮 + 主页插画替换。
-        同一张主页插画两边都会改到时以「主页插画」这边为准（把那组换皮的「主页插画」部分去掉）。"""
+        """交给替换引擎的完整方案：主战者换皮 + 第三方 Mod + 主页插画替换 + 卡背。
+        同一个目标皮肤同时选了第三方 Mod 时以第三方 Mod 为准；主页插画冲突以「主页插画」为准。"""
         homes = self._home_pairs()
         targets = {a for a, _ in homes}
+        mods_p = self._mods_plan()
+        mod_targets = {a for a, _, _ in mods_p}
         out = []
         for a, b, parts in swap_list(self.cfg.get('swaps', [])):
+            if a in mod_targets:
+                continue
             if a in targets and (parts is None or 'home' in parts):
                 keep = [k for k in (parts or PART_KEYS) if k != 'home']
                 if not keep:
                     continue
                 a, b, parts = swap_list([(a, b, keep)])[0]
             out.append((a, b, parts))
+        for a, mid, parts in mods_p:
+            if a in targets and (parts is None or 'home' in parts):
+                keep = [k for k in (parts or PART_KEYS) if k != 'home']
+                if not keep:
+                    continue
+                parts = tuple(keep)
+            out.append((a, thirdmod.MOD_PREFIX + mid, parts))
         out += [(a, b, ('home',)) for a, b in homes]
+        out += [(a, b, SLEEVE_PARTS) for a, b in self._sleeve_pairs()]
         return out
 
     def state(self):
@@ -287,7 +469,7 @@ class Backend:
             eng = self._engine_swaps()
             eng_applied = swap_list(self._applied_all())
             return {
-                'app': {'id': APP_ID, 'name': APP_NAME, 'version': VERSION, 'demo': self.demo,
+                'app': {'id': APP_ID, 'name': APP_NAME, 'version': VERSION, 'demo': self.demo, 'build': build_id(),
                         'dataDir': self.data_dir},
                 'game': {'dir': self.cfg.get('game_dir', ''), 'ok': self.sw is not None,
                          'persist': self.sw.persist if self.sw else None,
@@ -302,8 +484,13 @@ class Backend:
                 'dirty': (sorted(swap_list(eng), key=repr) != sorted(eng_applied, key=repr)
                           or sorted(self._card_art()) != sorted(self._card_art_applied())
                           or self._card_style() != self._card_style_applied()
+                          or bool(self.cfg.get('frame_gold')) != bool(self.sw.state.get('frame_gold') if self.sw and not self.demo else False)
+                          or self._foil_scenes() != self._foil_scenes_applied()
+                          or self._names() != self._names_applied()
+                          or self._avatar() != self._avatar_applied()
                           or self._card_quiet() != self._card_quiet_applied()
                           or self._card_faces() != self._card_faces_applied()
+                          or custom_cards_sig(self._custom_cards()) != custom_cards_sig(self._custom_cards_applied())
                           or (self.sw.keepvoice_effective() if self.sw and not self.demo else [])
                           != (sorted(map(int, self.sw.state.get('card_style_keepvoice') or [])) if self.sw and not self.demo else [])
                           or self._classic_plan() != self._classic_applied()
@@ -317,10 +504,26 @@ class Backend:
                 'cardStyleApplied': {str(k): v for k, v in self._card_style_applied().items()},
                 'homeSwaps': [{'target': a, 'source': b} for a, b in self._home_pairs()],
                 'homeApplied': [{'target': a, 'source': b} for a, b in self._home_applied()],
+                'sleeves': [{'target': a, 'source': b} for a, b in self._sleeve_pairs()],
+                'sleevesApplied': [{'target': a, 'source': b} for a, b in self._sleeve_applied()],
+                'sleeve1': self._sleeve1_state(),
                 'cardStyleKeepVoice': [int(c) for c in self.cfg.get('card_style_keepvoice') or []],
                 'cardStyleVoice': self.cfg.get('card_style_voice', True) is not False,
+                'frameGold': bool(self.cfg.get('frame_gold')),
+                'frameGoldApplied': bool((self.sw.state.get('frame_gold') if self.sw and not self.demo else False)),
+                'foilScenes': self._foil_scenes(),
+                'foilScenesApplied': self._foil_scenes_applied(),
+                'names': {str(k): str(v) for k, v in self._names().items()},
+                'namesApplied': {str(k): str(v) for k, v in self._names_applied().items()},
+                'avatar': self._avatar(),
+                'avatarApplied': self._avatar_applied(),
                 'cardFaces': [{'target': a, 'source': b, 'voice': v, 'foil': f} for a, b, v, f in self._card_faces()],
                 'cardFacesApplied': [{'target': a, 'source': b, 'voice': v, 'foil': f} for a, b, v, f in self._card_faces_applied()],
+                'customCards': self._custom_cards_state(),
+                'customCardsApplied': self._custom_cards_state(self._custom_cards_applied()),
+                'mods': self.mods_payload()['mods'],
+                'modPlan': [{'target': a, 'modId': mid, 'parts': list(p) if p else None} for a, mid, p in self._mods_plan()],
+                'modApplied': self._mods_applied(),
                 'skins': {'ver': self.skins_ver, 'loading': self.loading, 'count': len(self.skins)},
                 'task': dict(self.task) if self.task else None,
                 'result': self.result,
@@ -328,6 +531,7 @@ class Backend:
                 'prewarm': dict(self.prewarm),
                 'health': dict(self.health) if self.health else None,
                 'meta': dict(self.meta_info) if self.meta_info else None,
+                'envProblem': dict(self.env_problem) if self.env_problem else None,
                 'appUpdate': dict(self.app_update or {}, checking=self.app_update_checking, current=VERSION,
                                   canInstall=self.can_install()[0], installWhy=self.can_install()[1]),
                 'fps': dict(self.fps, want=self.cfg.get('fps120')) if self.fps else None,
@@ -411,7 +615,12 @@ class Backend:
         sw.card_quiet = [int(c) for c in self.cfg.get('card_quiet') or []]
         sw.card_style_keepvoice = [int(c) for c in self.cfg.get('card_style_keepvoice') or []]
         sw.card_style_voice = self.cfg.get('card_style_voice', True) is not False
+        sw.frame_gold = bool(self.cfg.get('frame_gold'))
+        sw.foil_scenes = norm_foil_scenes(self.cfg.get('foil_scenes'))
+        sw.names = {str(k): str(v) for k, v in (self.cfg.get('names') or {}).items()}
+        sw.avatar = [tuple(x) for x in (self.cfg.get('avatar') or []) if len(x) == 3]
         sw.card_faces = norm_faces(self.cfg.get('card_faces'))
+        sw.custom_cards = self._custom_cards()
         self._sync_classic(sw)
 
     # ------------------------------------------------------------ 自选背景图片
@@ -516,8 +725,9 @@ class Backend:
         raise ApiError(f'这台电脑上没找到{name}的安装目录。可以点「更换」手动选择{name}的游戏目录，之后就能一键切换了')
 
     # ------------------------------------------------------------ 配置方案（保存/载入替换方案和设置）
-    PROFILE_KEYS = ('swaps', 'home_swaps', 'card_art', 'card_quiet', 'card_style', 'card_style_keepvoice',
-                    'card_style_voice', 'card_faces', 'classic', 'fps120', 'auto_rescan', 'ui')
+    PROFILE_KEYS = ('swaps', 'home_swaps', 'sleeves', 'card_art', 'card_quiet', 'card_style', 'card_style_keepvoice',
+                    'card_style_voice', 'card_faces', 'classic', 'fps120', 'auto_rescan', 'ui',
+                    'frame_gold', 'foil_scenes', 'names')
 
     def _profiles_path(self):
         return os.path.join(self.data_dir, 'profiles.json')
@@ -547,10 +757,13 @@ class Backend:
         n = len(d.get('swaps') or [])
         if n:
             parts.append(f'换皮 {n} 组')
-        for key, label in (('card_art', '异画'), ('card_style', '风格'), ('card_faces', '卡面互换'), ('home_swaps', '主页插画')):
+        for key, label in (('card_art', '异画'), ('card_style', '风格'), ('card_faces', '卡面互换'), ('home_swaps', '主页插画'),
+                           ('sleeves', '卡背')):
             m = len(d.get(key) or [])
             if m:
                 parts.append(f'{label} {m}')
+        if d.get('foil_scenes'):
+            parts.append('普卡闪卡')
         if d.get('fps120'):
             parts.append('120 帧')
         if (d.get('ui') or {}).get('theme') == 'light':
@@ -708,7 +921,7 @@ class Backend:
             with self.lock:
                 self.prewarm['done'] += 1
 
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=6) as ex:
             list(ex.map(one, ids))
 
     def detect(self):
@@ -750,7 +963,7 @@ class Backend:
 
     def image(self, kind, sid):
         sw = self.sw
-        if not sw or not re.fullmatch(r'\d{1,10}', sid or ''):
+        if not sw or not re.fullmatch(r'(?:c1_)?\d{1,10}', sid or ''):
             return None
         key = (kind, sid)
         with self.lock:
@@ -817,6 +1030,43 @@ class Backend:
                 self.sw.card_quiet = quiet
         return self.state()
 
+    def sleeves_payload(self):
+        if not self.sw or self.demo:
+            return {'sleeves': []}
+        try:
+            items = self.sw.sleeve_list()
+        except Exception as ex:
+            raise ApiError(f'读取卡背失败：{ex}')
+        with self.lock:
+            self.sleeve_names = {x['id']: x['name'] for x in items}
+        return {'sleeves': items}
+
+    def _sleeve_name(self, sid):
+        names = getattr(self, 'sleeve_names', None)
+        if names is None and self.sw and not self.demo:
+            try:
+                self.sleeves_payload()
+            except ApiError:
+                pass
+            names = getattr(self, 'sleeve_names', None) or {}
+        return f'{(names or {}).get(str(sid), sid)}({sid})'
+
+    def set_sleeves(self, pairs):
+        if not isinstance(pairs, list):
+            raise ApiError('pairs 必须是列表')
+        out, seen = [], set()
+        for p in pairs:
+            a, b = str(p.get('target', '')), str(p.get('source', ''))
+            ok_b = b.isdigit() or (sleeve1.is_classic(b) and b[len(sleeve1.PREFIX):].isdigit())
+            if not a.isdigit() or not ok_b or a == b or a in seen:
+                continue
+            seen.add(a)
+            out.append([a, b])
+        with self.lock:
+            self.cfg['sleeves'] = out
+            self._save_cfg()
+        return self.state()
+
     def homes_payload(self):
         if not self.sw or self.demo:
             return {'homes': []}
@@ -860,6 +1110,286 @@ class Backend:
     def _card_quiet_applied(self):
         return sorted(int(c) for c in (self.sw.state.get('card_quiet') or [])) if self.sw and not self.demo else []
 
+    def _frame_gold(self):
+        return bool(self.cfg.get('frame_gold'))
+
+    def _foil_scenes(self):
+        return norm_foil_scenes(self.cfg.get('foil_scenes'))
+
+    def _foil_scenes_applied(self):
+        return norm_foil_scenes(self.sw.state.get('foil_scenes')) if self.sw and not self.demo else []
+
+    def set_foil_scenes(self, scenes):
+        """设置“全部普卡显示为官方闪卡”的生效场景（'battle'|'deck'|'collection' 的子集）。"""
+        if scenes is None:
+            scenes = []
+        if not isinstance(scenes, list):
+            raise ApiError('scenes 必须是列表')
+        norm = norm_foil_scenes(scenes)
+        with self.lock:
+            self.cfg['foil_scenes'] = norm
+            self._save_cfg()
+            if self.sw:
+                self.sw.foil_scenes = norm
+        return self.state()
+
+    def _names(self):
+        out = {}
+        for k, v in (self.cfg.get('names') or {}).items():
+            try:
+                n = int(k)
+            except (TypeError, ValueError):
+                continue
+            name = str(v).strip()
+            if name:
+                out[str(n)] = name
+        return out
+
+    def _names_applied(self):
+        if not self.sw or self.demo:
+            return {}
+        return {str(k): str(v) for k, v in ((self.sw.state or {}).get('names') or {}).items()}
+
+    def _avatar(self):
+        """乐园小人替换：[[槽位, 原模型, 显示成]]，见 core.SkinSwapper.AVATAR_SLOTS。"""
+        out, seen = [], set()
+        for x in (self.cfg.get('avatar') or []):
+            if not isinstance(x, (list, tuple)) or len(x) != 3:
+                continue
+            slot, src, dst = (str(x[0]).strip(), str(x[1]).strip(), str(x[2]).strip())
+            if not slot or not src or not dst or src == dst:
+                continue
+            key = (slot, src, dst)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append([slot, src, dst])
+        return out
+
+    def _avatar_applied(self):
+        if not self.sw or self.demo:
+            return []
+        return [list(x) for x in ((self.sw.state or {}).get('avatar') or [])]
+
+    def _avatar_thumb_path(self, name):
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'avatar_thumbs')
+        if not re.match(r'^[A-Za-z0-9_]+$', name or ''):
+            return None
+        p = os.path.join(base, name + '.webp')
+        return p if os.path.isfile(p) else None
+
+    def avatar_thumbs(self):
+        """套装缩略图：{模型名: /api/avatar_thumb?name=...}（只列有图的）。"""
+        out = {}
+        for slot in (self.sw.avatar_models() if self.sw and not self.demo else []):
+            if slot.get('slot') != 'costume':
+                continue
+            for m in slot.get('models') or []:
+                if self._avatar_thumb_path(m):
+                    out[m] = '/api/avatar_thumb?name=' + m
+        return out
+
+    def avatar_thumb_bytes(self, name):
+        p = self._avatar_thumb_path(name)
+        if not p:
+            raise ApiError('没有这张缩略图')
+        with open(p, 'rb') as f:
+            return f.read()
+
+    def avatar_payload(self):
+        slots = self.sw.avatar_models() if self.sw and not self.demo else []
+        try:
+            costumes = self.sw.avatar_costumes() if self.sw and not self.demo else []
+        except Exception as ex:
+            self.log(f'读取乐园小人变身套装失败：{ex}', 'warn')
+            costumes = []
+        for c in costumes:
+            if self._avatar_thumb_path(c['model']):
+                c['thumb'] = '/api/avatar_thumb?name=' + c['model']
+        # 旧配置里套装按模型名记，换成套装 ID（界面按 ID 显示名字）
+        by_model = {c['model']: c['id'] for c in costumes}
+        lst = [[s, by_model.get(a, a), by_model.get(b, b)] if s == 'costume' else [s, a, b] for s, a, b in self._avatar()]
+        return {'list': lst, 'applied': self._avatar_applied(), 'costumes': costumes,
+                'slots': [s for s in slots if s.get('slot') != 'costume'], 'thumbs': self.avatar_thumbs() if slots else {}}
+
+    def set_avatar(self, lst):
+        if lst is None:
+            lst = []
+        if not isinstance(lst, list):
+            raise ApiError('列表格式不对')
+        clean = []
+        for x in lst:
+            if not isinstance(x, (list, tuple)) or len(x) != 3:
+                continue
+            slot, src, dst = (str(x[0]).strip(), str(x[1]).strip(), str(x[2]).strip())
+            if not slot or not src or not dst or src == dst:
+                continue
+            clean.append([slot, src, dst])
+        with self.lock:
+            self.cfg['avatar'] = clean
+            self._save_cfg()
+            if self.sw:
+                self.sw.avatar = [tuple(x) for x in clean]
+        return self.state()
+
+    def names_payload(self):
+        if not self.sw or self.demo:
+            return {'cards': []}
+        try:
+            return {'cards': self.sw.name_list()}
+        except Exception as ex:
+            raise ApiError(f'读取卡牌列表失败：{ex}')
+
+    def set_names(self, names):
+        """names：{基础卡 ID: 新名字}，空名字 = 恢复原名。"""
+        if not isinstance(names, dict):
+            raise ApiError('names 必须是对象')
+        clean = {}
+        for k, v in names.items():
+            try:
+                cid = int(k)
+            except (TypeError, ValueError):
+                continue
+            name = str(v).strip()
+            if name:
+                if len(name) > 40:
+                    raise ApiError('卡名最多 40 个字')
+                clean[str(cid)] = name
+        with self.lock:
+            self.cfg['names'] = clean
+            self._save_cfg()
+            if self.sw:
+                self.sw.names = clean
+        return self.state()
+
+    def import_mod(self, body):
+        """扫描并导入第三方 Mod（支持文件夹路径、压缩包路径或浏览器上传的 base64 .zip）。"""
+        import base64
+        import tempfile
+        self._require_game()
+        from .core import ASSET_ANY, categorize
+        mode = str(body.get('mode') or '')
+        src_path = body.get('path')
+        name = body.get('name')
+        tmp_zip = None
+        if body.get('data'):
+            raw_b64 = str(body['data'])
+            if ',' in raw_b64[:128]:
+                raw_b64 = raw_b64.split(',', 1)[1]
+            try:
+                zbytes = base64.b64decode(raw_b64, validate=False)
+            except Exception:
+                raise ApiError('压缩包数据损坏，请重试')
+            if not zbytes:
+                raise ApiError('没有收到文件内容')
+            os.makedirs(self.data_dir, exist_ok=True)
+            fd, tmp_zip = tempfile.mkstemp(prefix='svmod_up_', suffix='.zip', dir=self.data_dir)
+            with os.fdopen(fd, 'wb') as fp:
+                fp.write(zbytes)
+            src_path = tmp_zip
+            if name and str(name).lower().endswith('.zip'):
+                name = str(name)[:-4]
+        elif not src_path:
+            if os.name != 'nt':
+                raise ApiError('手机/网页请使用「上传压缩包 (.zip)」导入第三方 Mod')
+            result = {}
+
+            def dlg():
+                try:
+                    from .winpick import pick_file, pick_folder
+                    if mode == 'folder':
+                        result['path'] = pick_folder('选择第三方 Mod 文件夹')
+                    else:
+                        result['path'] = pick_file(
+                            '选择第三方 Mod 压缩包',
+                            (('Mod 压缩包 (*.zip;*.7z;*.rar)', '*.zip;*.7z;*.rar'), ('所有文件', '*.*')),
+                        )
+                except Exception as ex:
+                    result['error'] = str(ex)
+
+            t = threading.Thread(target=dlg, daemon=True)
+            t.start()
+            t.join()
+            if result.get('error'):
+                raise ApiError('无法打开选择框：' + result['error'], 500)
+            src_path = result.get('path')
+            if not src_path:
+                return {'cancelled': True, 'state': self.state()}
+
+        try:
+            rows = self.sw._rows()
+            extra_rows = []
+            cur_dir = os.path.normcase(os.path.normpath(self.cfg.get('game_dir') or ''))
+            for d in (self.cfg.get('game_dirs') or {}).values():
+                if not d or os.path.normcase(os.path.normpath(d)) == cur_dir or not find_persistent(d):
+                    continue
+                try:
+                    extra_rows.append(SkinSwapper(d, self.data_dir)._rows())
+                except Exception:
+                    pass
+            mf = thirdmod.scan_and_import(src_path, self._mods_dir(), rows, ASSET_ANY, categorize,
+                                          name=name, extra_rows=extra_rows)
+        except ValueError as ex:
+            raise ApiError(str(ex))
+        except Exception as ex:
+            raise ApiError(f'扫描第三方 Mod 失败：{ex}')
+        finally:
+            if tmp_zip and os.path.isfile(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
+        orig_desc = self._name(mf['orig_id']) if mf.get('orig_id') else '未知'
+        msg = f'已导入第三方 Mod「{mf["name"]}」：识别 {mf["asset_count"]} 个资源（来自 {orig_desc}）'
+        if mf.get('unmatched_count'):
+            msg += f'，另有 {mf["unmatched_count"]} 个文件未识别'
+        self.log(msg, 'ok')
+        return {'imported': mf['id'], 'assetCount': mf['asset_count'], 'unmatchedCount': mf.get('unmatched_count', 0),
+                'origId': mf.get('orig_id'), 'state': self.state()}
+
+    def set_mods_plan(self, items):
+        from .core import norm_parts
+        if not isinstance(items, list):
+            raise ApiError('items 必须是列表')
+        mdir = self._mods_dir()
+        out, seen = [], set()
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            a = str(it.get('target', ''))
+            mid = thirdmod.norm_mod_id(it.get('modId', ''))
+            if not a or not mid or a in seen or not thirdmod.load_mod(mdir, mid):
+                continue
+            p = norm_parts(it.get('parts'))
+            seen.add(a)
+            out.append({'target': a, 'modId': mid, 'parts': list(p) if p else None})
+        with self.lock:
+            self.cfg['mods'] = out
+            self._save_cfg()
+        return self.state()
+
+    def mod_action(self, body):
+        act = str(body.get('action') or '')
+        mid = thirdmod.norm_mod_id(body.get('modId', ''))
+        if not mid:
+            raise ApiError('缺少 modId')
+        if act == 'rename':
+            try:
+                mf = thirdmod.rename_mod(self._mods_dir(), mid, body.get('name', ''))
+                self.log(f'第三方 Mod 已改名为「{mf["name"]}」', 'info')
+            except ValueError as ex:
+                raise ApiError(str(ex))
+            return self.state()
+        if act == 'delete':
+            name = self._mod_name(mid)
+            with self.lock:
+                thirdmod.delete_mod(self._mods_dir(), mid)
+                self.cfg['mods'] = [x for x in (self.cfg.get('mods') or []) if thirdmod.norm_mod_id(x.get('modId')) != mid]
+                self._save_cfg()
+            self.log(f'已删除第三方 Mod：{name}', 'info')
+            return self.state()
+        raise ApiError(f'未知操作：{act}')
+
     def _card_style(self):
         return norm_styles(self.cfg.get('card_style'))
 
@@ -874,8 +1404,9 @@ class Backend:
         except Exception as ex:
             raise ApiError(f'读取卡牌风格失败：{ex}')
 
-    def set_card_style(self, styles, keep_voice=None, voice=None):
-        """styles：{普通卡 ID: 风格 ID}；keep_voice：其中保留原版语音的卡（不传就保持原设置）。"""
+    def set_card_style(self, styles, keep_voice=None, voice=None, frame=None):
+        """styles：{普通卡 ID: 风格 ID}；keep_voice：其中保留原版语音的卡（不传就保持原设置）；
+        frame：暗金卡框（把所有卡的默认卡框换成暗金框，不传就保持原设置）。"""
         if not isinstance(styles, dict):
             raise ApiError('styles 必须是对象')
         st = {k: v for k, v in norm_styles(styles).items() if v}
@@ -890,11 +1421,15 @@ class Backend:
             self.cfg['card_style'] = {str(k): v for k, v in st.items()}
             self.cfg['card_style_keepvoice'] = keep_voice
             self.cfg['card_style_voice'] = bool(voice)
+            if frame is not None:
+                self.cfg['frame_gold'] = bool(frame)
             self._save_cfg()
             if self.sw:
                 self.sw.card_style = st
                 self.sw.card_style_keepvoice = keep_voice
                 self.sw.card_style_voice = bool(voice)
+                if frame is not None:
+                    self.sw.frame_gold = bool(frame)
         return self.state()
 
     def _card_faces(self):
@@ -924,8 +1459,187 @@ class Backend:
                 self.sw.card_faces = faces
         return self.state()
 
+    def _custom_cards_dir(self):
+        return os.path.join(self.data_dir, 'custom_cards')
+
+    def _custom_cards(self):
+        return norm_custom_cards(self.cfg.get('custom_cards'))
+
+    def _custom_cards_applied(self):
+        return norm_custom_cards(self.sw.state.get('custom_cards')) if self.sw and not self.demo else {}
+
+    def _custom_cards_state(self, data=None):
+        cc = self._custom_cards() if data is None else norm_custom_cards(data)
+        out = {}
+        for cid_s, item in cc.items():
+            out[cid_s] = {
+                'cid': item['cid'],
+                'fit': item['fit'],
+                'evoSame': item['evoSame'],
+                'normalUrl': f'/img/customcard/{item["normal"]["file"]}',
+                'evoUrl': f'/img/customcard/{item["evo"]["file"]}' if item.get('evo') else '',
+                'normalSha1': item['normal']['sha1'],
+                'evoSha1': item['evo']['sha1'] if item.get('evo') else '',
+            }
+        return out
+
+    def _prune_custom_card_files(self):
+        d = self._custom_cards_dir()
+        if not os.path.isdir(d):
+            return
+        keep = set()
+        for src in (self._custom_cards(), self._custom_cards_applied()):
+            for item in src.values():
+                if item.get('normal') and item['normal'].get('file'):
+                    keep.add(item['normal']['file'])
+                if item.get('evo') and item['evo'].get('file'):
+                    keep.add(item['evo']['file'])
+        for fn in os.listdir(d):
+            if fn not in keep:
+                try:
+                    os.remove(os.path.join(d, fn))
+                except OSError:
+                    pass
+
+    def _card_name(self, cid):
+        cid_s = str(cid)
+        sw = self.sw
+        if sw:
+            try:
+                labels, _ = sw._labels()
+                if f'CN_{cid_s}' in labels:
+                    return str(labels[f'CN_{cid_s}'])
+            except Exception:
+                pass
+        return cid_s
+
+    def custom_card_file(self, name):
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+\.(png|jpg|jpeg|webp|bmp)', str(name or '')):
+            return None
+        p = os.path.join(self._custom_cards_dir(), name)
+        return p if os.path.isfile(p) else None
+
+    def set_custom_cards(self, body):
+        """管理自定义卡面：action = set / update / remove / clear。"""
+        import base64
+        import hashlib
+        import io
+        from PIL import Image
+        act = str(body.get('action') or 'set')
+        if act == 'clear':
+            with self.lock:
+                self.cfg['custom_cards'] = {}
+                self._save_cfg()
+                if self.sw:
+                    self.sw.custom_cards = {}
+                self._prune_custom_card_files()
+            self.log('已清空全部自定义卡面', 'info')
+            return self.state()
+
+        try:
+            cid = int(body.get('cid'))
+        except (TypeError, ValueError):
+            raise ApiError('无效的卡牌 ID')
+        cid_s = str(cid)
+        cc = self._custom_cards()
+
+        if act == 'remove':
+            with self.lock:
+                cc.pop(cid_s, None)
+                self.cfg['custom_cards'] = cc
+                self._save_cfg()
+                if self.sw:
+                    self.sw.custom_cards = cc
+                self._prune_custom_card_files()
+            self.log(f'已移除自定义卡面：{self._card_name(cid)}', 'info')
+            return self.state()
+
+        if act == 'update':
+            item = cc.get(cid_s)
+            if not item:
+                raise ApiError('这张卡还没有自定义图片')
+            if body.get('fit') in ('cover', 'contain'):
+                item['fit'] = body['fit']
+            if 'evoSame' in body:
+                item['evoSame'] = bool(body['evoSame'])
+            if body.get('clearSlot') == 'evo':
+                item['evo'] = None
+            with self.lock:
+                self.cfg['custom_cards'] = norm_custom_cards(cc)
+                self._save_cfg()
+                if self.sw:
+                    self.sw.custom_cards = self._custom_cards()
+                self._prune_custom_card_files()
+            return self.state()
+
+        if act != 'set':
+            raise ApiError(f'未知操作：{act}')
+
+        slot = 'evo' if body.get('slot') == 'evo' else 'normal'
+        data = str(body.get('data') or '')
+        if ',' in data[:128]:
+            data = data.split(',', 1)[1]
+        try:
+            raw = base64.b64decode(data, validate=False)
+        except Exception:
+            raise ApiError('图片数据损坏，请重新选择')
+        if not raw:
+            raise ApiError('没有收到图片内容')
+        if len(raw) > self.BG_MAX:
+            raise ApiError('图片太大了（请换 30 MB 以内的图片）')
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                im = im.convert('RGBA')
+                if max(im.size) > 2048:
+                    im.thumbnail((2048, 2048), Image.LANCZOS)
+                buf = io.BytesIO()
+                im.save(buf, format='PNG', optimize=False, compress_level=4)
+                png_bytes = buf.getvalue()
+        except Exception:
+            raise ApiError('认不出这张图片，请使用 JPG、PNG、WebP 或 BMP 格式')
+
+        digest = hashlib.sha1(png_bytes).hexdigest()
+        fname = f'{cid_s}_{slot[0]}_{digest[:12]}.png'
+        out_dir = self._custom_cards_dir()
+        os.makedirs(out_dir, exist_ok=True)
+        dst = os.path.join(out_dir, fname)
+        if not os.path.isfile(dst):
+            tmp = dst + '.tmp'
+            with open(tmp, 'wb') as fp:
+                fp.write(png_bytes)
+            os.replace(tmp, dst)
+
+        with self.lock:
+            cc = self._custom_cards()
+            cur = cc.get(cid_s) or {
+                'cid': cid,
+                'fit': 'contain' if body.get('fit') == 'contain' else 'cover',
+                'evoSame': bool(body.get('evoSame', True)),
+                'normal': None,
+                'evo': None,
+            }
+            if body.get('fit') in ('cover', 'contain'):
+                cur['fit'] = body['fit']
+            if 'evoSame' in body:
+                cur['evoSame'] = bool(body['evoSame'])
+            cur[slot] = {'file': fname, 'sha1': digest}
+            if slot == 'evo' and not cur.get('normal'):
+                # 仅先传进化图时也先占位为主图，避免不完整结构
+                cur['normal'] = dict(cur['evo'])
+            cc[cid_s] = cur
+            normed = norm_custom_cards(cc)
+            self.cfg['custom_cards'] = normed
+            self._save_cfg()
+            if self.sw:
+                self.sw.custom_cards = normed
+            self._prune_custom_card_files()
+        self.log(f'已设置自定义卡面（{self._card_name(cid)} · {"进化后" if slot == "evo" else "主卡面"}）', 'ok')
+        return self.state()
+
     def _has_cards(self):
-        return bool(self.cfg.get('card_art') or self.cfg.get('card_style') or self.cfg.get('card_faces'))
+        return bool(self.cfg.get('card_art') or self.cfg.get('card_style') or self.cfg.get('card_faces')
+                    or self.cfg.get('frame_gold') or self.cfg.get('foil_scenes')
+                    or self.cfg.get('names') or self.cfg.get('custom_cards'))
 
     # ------------------------------------------------------------ 一代（怀旧服）主战者
     def _classic_pack(self):
@@ -965,6 +1679,93 @@ class Backend:
             return
         sw.classic_pack = self._classic_pack()
         sw.classic = self._classic_plan()
+        sw.sleeve1 = self._sleeve1_pack()
+
+    # ------------------------------------------------------------ 一代卡背数据包（卡背选项卡里当来源用）
+    def _sleeve1_pack(self):
+        p = self.cfg.get('sleeve1_pack')
+        cur = getattr(self, '_s1pack', None)
+        if not p or not os.path.isfile(p):
+            return None
+        if cur is not None and cur.path == p:
+            return cur
+        try:
+            self._s1pack = sleeve1.SleevePack(p)
+        except Exception as ex:
+            self.log(f'一代卡背数据包读不了：{ex}', 'error')
+            self._s1pack = None
+        return self._s1pack
+
+    def _sleeve1_state(self):
+        pk = self._sleeve1_pack()
+        return {'count': len(pk.items), 'size': os.path.getsize(pk.path), 'made': pk.meta.get('made', '')} if pk else None
+
+    def _activate_sleeve1(self, dst, cur=''):
+        try:
+            pk = sleeve1.SleevePack(dst)
+            n = len(pk.items)
+            pk.close()
+        except Exception as ex:
+            raise ApiError(f'这不是一代卡背数据包，或文件已损坏：{ex}')
+        dst_dir = os.path.join(self.data_dir, 'sleeve1')
+        with self.lock:
+            self.cfg['sleeve1_pack'] = dst
+            self._save_cfg()
+            old = getattr(self, '_s1pack', None)
+            self._s1pack = None
+            self.sleeve_names = None
+        if old is not None and old.path != dst:
+            old.close()
+        self._sync_classic(self.sw)
+        if cur and os.path.normcase(cur) != os.path.normcase(dst) and os.path.normcase(os.path.dirname(cur)) == os.path.normcase(dst_dir):
+            try:
+                os.remove(cur)
+            except OSError:
+                pass
+        msg = f'已导入一代卡背数据包：{n} 个卡背'
+        self.log(msg, 'ok')
+        return msg, {}
+
+    def import_sleeve1(self, path=None):
+        """导入一代卡背数据包（.svsleeve）：复制到工具的数据目录（原文件可以删掉）。"""
+        if not path:
+            if os.name != 'nt':
+                raise ApiError('手机版暂时不能导入一代卡背数据包，请在电脑版里使用')
+            result = {}
+
+            def dlg():
+                try:
+                    from .winpick import pick_file
+                    result['path'] = pick_file('选择一代卡背数据包', (('一代卡背数据包', '*.svsleeve'), ('所有文件', '*.*')))
+                except Exception as ex:
+                    result['error'] = str(ex)
+            t = threading.Thread(target=dlg, daemon=True)
+            t.start()
+            t.join()
+            if result.get('error'):
+                raise ApiError('无法打开文件选择框：' + result['error'], 500)
+            path = result.get('path')
+            if not path:
+                return self.state()
+        path = os.path.normpath(str(path).strip().strip('"'))
+        try:
+            pk = sleeve1.SleevePack(path)
+            pk.close()
+        except Exception as ex:
+            raise ApiError(f'这不是一代卡背数据包，或文件已损坏：{ex}')
+        dst_dir = os.path.join(self.data_dir, 'sleeve1')
+        cur = self.cfg.get('sleeve1_pack') or ''
+
+        def fn():
+            os.makedirs(dst_dir, exist_ok=True)
+            dst = path
+            if os.path.normcase(os.path.dirname(os.path.abspath(path))) != os.path.normcase(os.path.abspath(dst_dir)):
+                # 每次存成新文件名再切换：旧包这时多半还被打开着（界面在刷新缩略图），Windows 上覆盖会报拒绝访问
+                stamp = time.strftime('%Y%m%d-%H%M%S')
+                dst = os.path.join(dst_dir, f'sleeve1-{stamp}.svsleeve')
+                dst = self._copy_pack(path, dst, '一代卡背数据包')
+            return self._activate_sleeve1(dst, cur)
+        return self._start_task('import', '导入数据包', fn)
 
     def _classic_name(self, cid):
         pk = self._classic_pack()
@@ -985,6 +1786,8 @@ class Backend:
             return {'leaders': [], 'targets': []}
         leaders = []
         for L in pk.meta.get('leaders', []):
+            if str(L['id']) in classic.EXCLUDED_IDS:
+                continue
             leaders.append({'id': str(L['id']), 'name': classic.leader_name(L), 'nameJp': (L.get('name') or {}).get('jpn', ''),
                             'cls': L.get('clan', 0), 'clsName': classic.CLASS_ZH.get(L.get('clan', 0), '其他'),
                             'voices': len(L.get('voices') or {}), 'texts': len(L.get('text') or {}),
@@ -993,7 +1796,15 @@ class Backend:
         targets = [s['id'] for s in self.skins if s.get('downloaded')]
         special = [s['id'] for s in self.skins if s.get('downloaded')
                    and not (s.get('skinType') in (0, 3) and not s.get('hasEvolve'))]
-        return {'leaders': leaders, 'targets': targets, 'special': special}
+        # 一代边框：有专属边框的一代主战者（其余用一代通用边框），能挂边框的二代皮肤（只有独占专属边框的豪华皮肤）
+        try:
+            frame_targets = sorted(self.sw.classic_frame_targets()) if self.sw and not self.demo else []
+        except Exception:
+            frame_targets = []
+        for x in leaders:
+            fk = classic.frame_key(x['id'])
+            x['frame'] = 'own' if fk == x['id'] else ('group' if fk in ('uma', 'sn') else 'default')
+        return {'leaders': leaders, 'targets': targets, 'special': special, 'frameTargets': frame_targets}
 
     def classic_image(self, cid, key):
         pk = self._classic_pack()
@@ -1001,6 +1812,75 @@ class Backend:
         if not L or key not in ('head', 'thumb', 'profile', 'base', 'win', 'lose', 'log') or key not in L.get('files', {}):
             return None
         return pk.read(L['files'][key])
+
+    def _check_env(self):
+        """启动自检：原生组件能不能用、临时目录和数据目录所在的盘还剩多少空间。结果显示在界面顶部。"""
+        import tempfile
+        try:
+            bad = check_components()
+        except Exception as ex:
+            bad = [repr(ex)]
+        tmp = tempfile.gettempdir()
+        ft, fd = _free_gb(tmp), _free_gb(self.data_dir)
+        low = [(d, f) for d, f in ((tmp, ft), (self.data_dir, fd)) if f is not None and f < LOW_SPACE_GB]
+        if bad:
+            if ft is not None and ft >= LOW_SPACE_GB * 2:
+                why = (f'工具每次启动都要先把组件解压到临时目录（{tmp}），这次没解压完整'
+                       f'（{_drive_of(tmp)}现在剩 {ft:.1f} GB，可能是启动时空间不够，或被杀毒软件拦截）。'
+                       '请完全关闭工具再重新打开；还不行就把工具加进杀毒软件的信任列表。')
+            else:
+                free = f'（现在只剩 {ft:.1f} GB）' if ft is not None else ''
+                why = (f'多半是{_drive_of(tmp)}空间不足{free}：工具每次启动都要先把组件解压到临时目录（{tmp}），'
+                       '空间不够就解压不全。请清理出至少 5 GB 空间，然后完全关闭工具再重新打开（只腾空间不重启没用）。')
+            text = f'工具有组件没加载成功（{"；".join(bad)[:240]}）。{why}在这之前替换会大量失败。'
+            self.env_problem = {'level': 'danger', 'text': text}
+            self.log(text, 'error')
+        elif low:
+            d, f = min(low, key=lambda x: x[1])
+            text = (f'{_drive_of(d)}只剩 {f:.1f} GB 空间。工具的临时文件、替换缓存和导入的数据包都放在这里，空间不够会导致替换失败。'
+                    '建议清理出至少 5 GB；导入一代数据包时如果放不下，工具会直接使用原位置的文件，不再复制。')
+            if fd is not None and fd < LOW_SPACE_GB and os.path.normcase(self.data_dir) != os.path.normcase(
+                    os.path.join(app_dir(), 'data')):
+                text += (f'工具的数据目录（{self.data_dir}）也在这个盘：可以先点「全部还原」，再在工具 exe 旁边新建一个叫 '
+                         'data 的文件夹，重新打开工具后设置、备份和缓存就都放到 exe 所在的盘了（便携模式）。')
+            self.env_problem = {'level': 'warn', 'text': text}
+            self.log(text, 'warn')
+
+    def _copy_pack(self, path, dst, label):
+        """导入数据包：复制到工具的数据目录，返回最终要用的路径。目标盘空间不够、或复制到一半写满了，
+        就不复制，直接用原位置的文件（2026-12-04 用户朋友 C 盘满，2.6 GB 的高清数据包导入失败 4 次）。"""
+        import errno
+        total = os.path.getsize(path)
+        free = _free_gb(os.path.dirname(dst))
+        need = total / 2 ** 30 + 0.5
+
+        def in_place(why):
+            self.log(f'{label}：{why}，没有复制，直接使用原位置的文件：{path}。'
+                     '请不要删除或移动这个文件，否则要重新导入。', 'warn')
+            return path
+        if free is not None and free < need:
+            return in_place(f'{_drive_of(dst)}只剩 {free:.1f} GB，复制需要约 {need:.1f} GB')
+        tmp = dst + '.tmp'
+        done = 0
+        try:
+            with open(path, 'rb') as fi, open(tmp, 'wb') as fo:
+                while True:
+                    b = fi.read(8 << 20)
+                    if not b:
+                        break
+                    fo.write(b)
+                    done += len(b)
+                    self._progress(done, total, f'正在复制数据包 {done >> 20} / {total >> 20} MB')
+            os.replace(tmp, dst)
+            return dst
+        except OSError as ex:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            if ex.errno == errno.ENOSPC:
+                return in_place(f'复制到一半{_drive_of(dst)}写满了')
+            raise
 
     def _clean_classic_dir(self, keep):
         """删掉工具目录里不再使用的旧数据包（删不掉的——还被打开着——下次启动时再删）。"""
@@ -1016,6 +1896,27 @@ class Backend:
                     os.remove(p)
                 except OSError:
                     pass
+
+    def _activate_classic(self, dst, cur=''):
+        try:
+            pk = classic.Pack(dst)
+            n = len(pk.leaders)
+            pk.close()
+        except Exception as ex:
+            raise ApiError(f'这不是一代主战者数据包，或文件已损坏：{ex}')
+        with self.lock:
+            self.cfg['classic_pack'] = dst
+            self._save_cfg()
+            old = getattr(self, '_cpack', None)
+            self._cpack = None
+        if old is not None and old.path != dst:
+            old.close()
+        self._sync_classic(self.sw)
+        if cur and os.path.normcase(cur) != os.path.normcase(dst):
+            self._clean_classic_dir(dst)
+        msg = f'已导入一代主战者数据包：{n} 个主战者'
+        self.log(msg, 'ok')
+        return msg, {}
 
     def import_classic(self, path=None):
         """导入一代主战者数据包：复制到工具的数据目录（原文件可以删掉）。"""
@@ -1041,7 +1942,6 @@ class Backend:
         path = os.path.normpath(str(path).strip().strip('"'))
         try:
             pk = classic.Pack(path)
-            n = len(pk.leaders)
             pk.close()
         except Exception as ex:
             raise ApiError(f'这不是一代主战者数据包，或文件已损坏：{ex}')
@@ -1060,31 +1960,8 @@ class Backend:
                 while os.path.exists(dst):
                     k += 1
                     dst = os.path.join(dst_dir, f'classic-{stamp}-{k}.svpack')
-                tmp = dst + '.tmp'
-                total = os.path.getsize(path)
-                done = 0
-                with open(path, 'rb') as fi, open(tmp, 'wb') as fo:
-                    while True:
-                        b = fi.read(8 << 20)
-                        if not b:
-                            break
-                        fo.write(b)
-                        done += len(b)
-                        self._progress(done, total, f'正在复制数据包 {done >> 20} / {total >> 20} MB')
-                os.replace(tmp, dst)
-            with self.lock:
-                self.cfg['classic_pack'] = dst
-                self._save_cfg()
-                old = getattr(self, '_cpack', None)
-                self._cpack = None
-            if old is not None and old.path != dst:
-                old.close()
-            self._sync_classic(self.sw)
-            if cur and os.path.normcase(cur) != os.path.normcase(dst):
-                self._clean_classic_dir(dst)
-            msg = f'已导入一代主战者数据包：{n} 个主战者'
-            self.log(msg, 'ok')
-            return msg, {}
+                dst = self._copy_pack(path, dst, '一代主战者数据包')
+            return self._activate_classic(dst, cur)
         return self._start_task('import', '导入数据包', fn)
 
     def set_classic(self, pairs):
@@ -1149,9 +2026,43 @@ class Backend:
         if not self.sw:
             raise ApiError('请先选择影之诗的安装目录')
 
+    def _game_files_locked(self):
+        """游戏进程如果只是没退干净、文件其实没被占用，就不该拦着不让替换。"""
+        per = getattr(self.sw, 'persist', None) if self.sw else None
+        if not per:
+            return True
+        paths = [os.path.join(per, 'meta')]
+        try:
+            for name in sorted(os.listdir(os.path.join(per, 'dat')))[:3]:
+                paths.append(os.path.join(per, 'dat', name))
+        except OSError:
+            pass
+        for q in paths:
+            try:
+                with open(q, 'r+b'):
+                    pass
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+        return False
+
+    def _game_busy(self):
+        """替换前实时复查游戏进程；刚关掉时缓存里可能还留着名字，所以这里要现场再查一次。"""
+        if self.demo:
+            return None
+        try:
+            name = game_running()
+        except Exception:
+            name = None
+        with self.lock:
+            self.running = name
+        return name
+
     def _require_idle(self):
-        if self.running and not self.demo:
-            raise ApiError(f'游戏正在运行（{self.running}），请先完全退出游戏再操作', 409)
+        busy = self._game_busy()
+        if busy:
+            raise ApiError(f'游戏正在运行（{busy}），请先完全退出游戏再操作', 409)
         if self.task:
             raise ApiError('正在执行：' + self.task['label'] + '，请稍候', 409)
 
@@ -1188,10 +2099,10 @@ class Backend:
             if self.task:
                 self.task.update(done=k, total=n, text=text)
 
-    def _do_apply(self, swaps):
+    def _do_apply(self, swaps, only=None):
         if self.demo:
             return self._demo_apply(swaps)
-        changed, report = self.sw.apply(swaps, progress=self._progress)
+        changed, report = self.sw.apply(swaps, progress=self._progress, only=only)
         for line in report:
             self.log(line.strip(), 'info')
         st = getattr(self.sw, 'last_stats', {}) or {}
@@ -1223,7 +2134,87 @@ class Backend:
         self.log(summary, 'ok')
         return summary, {}
 
-    def apply(self):
+    # ------------------------------------------------------------ 按组替换
+    def _group_label(self, kind, a, b, parts=None):
+        if kind == 'home':
+            return f'主页插画 {self._home_name(a)} ← {self._home_name(b)}'
+        if kind == 'sleeve':
+            return f'卡背 {self._sleeve_name(a)} ← {self._sleeve_name(b)}'
+        if kind == 'classic':
+            return f'{self._name(a)} ← 一代 {self._classic_name(b)}'
+        if kind == 'mod' or str(b).startswith(thirdmod.MOD_PREFIX):
+            note = '' if parts is None else f'（只换 {len(parts)} 部分）'
+            return f'{self._name(a)} ← 第三方 Mod：{self._mod_name(b)}{note}'
+        note = '' if parts is None else f'（只换 {len(parts)} 部分）'
+        return f'{self._name(a)} ← {self._name(b)}{note}'
+
+    def apply_groups(self):
+        """替换方案按组列出（一组 = 一个目标皮肤 / 一张主页插画 / 卡面类设置），带状态：
+        done 已生效、new 待应用、changed 有改动、remove 待取消（方案里删了、游戏里还是替换后的）。"""
+        if not self.sw or self.demo:
+            return {'groups': []}
+        from .core import SkinSwapper as _S
+        want, have = {}, {}
+        kind_of = lambda b, parts: (
+            'home' if parts == ('home',) else
+            'sleeve' if parts == SLEEVE_PARTS else
+            'mod' if str(b).startswith(thirdmod.MOD_PREFIX) else 'skin'
+        )  # noqa: E731
+        for a, b, parts in self._engine_swaps():
+            want[_S.group_of(a, parts)] = (kind_of(b, parts), a, b, parts)
+        for a, b, parts in swap_list(self._applied_all()):
+            have[_S.group_of(a, parts)] = (kind_of(b, parts), a, b, parts)
+        for a, c in self._classic_plan():
+            want.setdefault(f'skin:{a}', ('classic', a, c, None))
+        for a, c in self._classic_applied():
+            have.setdefault(f'skin:{a}', ('classic', a, c, None))
+        out = []
+        for key in list(want) + [k for k in have if k not in want]:
+            w, h = want.get(key), have.get(key)
+            st = 'done' if w and h == w else 'new' if w and not h else 'changed' if w else 'remove'
+            kind, a, b, parts = w or h
+            out.append({'key': key, 'kind': kind, 'status': st, 'label': self._group_label(kind, a, b, parts),
+                        'was': self._group_label(h[0], h[1], h[2], h[3]) if h and st == 'changed' else ''})
+        # 卡面类设置（异画、风格、互换、普卡变闪卡）算一组
+        keep_now = self.sw.keepvoice_effective() if self.sw else []
+        keep_done = sorted(map(int, self.sw.state.get('card_style_keepvoice') or [])) if self.sw else []
+        cw = (sorted(self._card_art()), self._card_style(), sorted(self._card_quiet()), self._card_faces(),
+              keep_now, self._foil_scenes())
+        ch = (sorted(self._card_art_applied()), self._card_style_applied(), sorted(self._card_quiet_applied()),
+              self._card_faces_applied(), keep_done, self._foil_scenes_applied())
+        n_w = len(cw[0]) + len(cw[1]) + len(cw[3]) + len(cw[5])
+        n_h = len(ch[0]) + len(ch[1]) + len(ch[3]) + len(ch[5])
+        if n_w or n_h:
+            def desc(x):
+                parts = [f'异画 {len(x[0])} 张'] if x[0] else []
+                parts += [f'风格 {len(x[1])} 张'] if x[1] else []
+                parts += [f'卡面互换 {len(x[3])} 张'] if x[3] else []
+                if x[5]:
+                    parts.append('普卡闪卡（' + '/'.join(FOIL_SCENE_LABELS.get(s, s) for s in x[5]) + '）')
+                return '卡面：' + ('、'.join(parts) or '全部取消')
+            st = 'done' if cw == ch else 'new' if not n_h else 'changed' if n_w else 'remove'
+            out.append({'key': 'cards', 'kind': 'cards', 'status': st, 'label': desc(cw),
+                        'was': desc(ch) if st == 'changed' else ''})
+        cc_w = self._custom_cards()
+        cc_h = self._custom_cards_applied()
+        for cid_s in sorted(set(cc_w) | set(cc_h), key=lambda x: int(x) if x.isdigit() else 0):
+            w_item, h_item = cc_w.get(cid_s), cc_h.get(cid_s)
+            w_sig = custom_cards_sig({cid_s: w_item}) if w_item else []
+            h_sig = custom_cards_sig({cid_s: h_item}) if h_item else []
+            st = 'done' if w_item and w_sig == h_sig else 'new' if w_item and not h_item else 'changed' if w_item else 'remove'
+            out.append({
+                'key': f'customcard:{cid_s}',
+                'kind': 'customcard',
+                'status': st,
+                'label': f'自定义卡面：{self._card_name(cid_s)}',
+                'was': '',
+            })
+        stale = bool(self.sw.logic_stale()) if self.sw else False
+        return {'groups': out, 'stale': stale}
+
+    def apply(self, groups=None):
+        if groups is not None:
+            return self.apply_only(groups)
         self._require_game()
         self._require_idle()
         swaps = self._engine_swaps()
@@ -1233,12 +2224,35 @@ class Backend:
         art = self._card_art()
         sty = self._card_style()
         self.log('开始替换：' + '，'.join([(f'主页插画 {self._home_name(a)} → {self._home_name(b)}' if parts == ('home',) else
+                                           f'卡背 {self._sleeve_name(a)} → {self._sleeve_name(b)}' if parts == SLEEVE_PARTS else
+                                           f'{self._name(a)} ← 第三方 Mod：{self._mod_name(b)}' if str(b).startswith(thirdmod.MOD_PREFIX) else
                                            f'{self._name(a)} → {self._name(b)}' + ('' if parts is None else f'（只替换 {len(parts)} 部分）'))
                                           for a, b, parts in swap_list(swaps)] + ([f'卡面异画 {len(art)} 张'] if art else [])
                                          + ([f'卡牌风格 {len(sty)} 张'] if sty else [])
+                                         + (['暗金卡框'] if self._frame_gold() else [])
+                                         + ([f'普卡闪卡（{"/".join(FOIL_SCENE_LABELS.get(s, s) for s in self._foil_scenes())}）']
+                                            if self._foil_scenes() else [])
+                                         + ([f'卡牌改名 {len(self._names())} 张'] if self._names() else [])
                                          + ([f'卡面互换 {len(self._card_faces())} 张'] if self._card_faces() else [])
+                                         + ([f'自定义卡面 {len(self._custom_cards())} 张'] if self._custom_cards() else [])
                                          + [f'一代主战者 {self._classic_name(c)} → {self._name(a)}' for a, c in self._classic_plan()]), 'info')
         return self._start_task('apply', '替换', lambda: self._do_apply(swaps))
+
+    def apply_only(self, groups):
+        """只替换选中的组，其它组在游戏里的文件原样不动。"""
+        self._require_game()
+        self._require_idle()
+        if not isinstance(groups, list) or not groups:
+            raise ApiError('先勾选要替换的项')
+        valid = {g['key']: g for g in self.apply_groups()['groups']}
+        only = [str(k) for k in groups if str(k) in valid]
+        if not only:
+            raise ApiError('选中的项已经不在方案里了，请刷新后重试')
+        swaps = self._engine_swaps()
+        self._sync_classic(self.sw)
+        self.log('只替换选中的：' + '，'.join(('取消 ' if valid[k]['status'] == 'remove' else '') + valid[k]['label']
+                                             for k in only), 'info')
+        return self._start_task('apply', '替换', lambda: self._do_apply(swaps, only))
 
     def revert(self, clear_plan=True):
         self._require_game()
@@ -1247,17 +2261,28 @@ class Backend:
             with self.lock:
                 self.cfg['swaps'] = []
                 self.cfg['home_swaps'] = []
+                self.cfg['sleeves'] = []
                 self.cfg['card_art'] = []
                 self.cfg['card_style'] = {}
                 self.cfg['card_quiet'] = []
                 self.cfg['card_style_keepvoice'] = []
                 self.cfg['card_faces'] = []
+                self.cfg['frame_gold'] = False
+                self.cfg['foil_scenes'] = []
+                self.cfg['names'] = {}
+                self.cfg['custom_cards'] = {}
+                self.cfg['mods'] = []
                 if self.sw:
                     self.sw.card_art = []
+                    self.sw.frame_gold = False
+                    self.sw.foil_scenes = []
+                    self.sw.names = {}
                     self.sw.card_style = {}
                     self.sw.card_quiet = []
                     self.sw.card_style_keepvoice = []
                     self.sw.card_faces = []
+                    self.sw.custom_cards = {}
+                self._prune_custom_card_files()
                 self._save_cfg()
         return self._start_task('revert', '还原', self._do_revert)
 
@@ -1265,7 +2290,7 @@ class Backend:
         if self.demo:
             need = sorted(map(list, swaps)) != sorted(self.demo_applied)
             return need, ('替换方案有变化' if need else '没有变化')
-        if not swaps and not self._has_cards() and not self._applied_all():
+        if not swaps and not self._has_cards() and not self._applied_all() and not self._foil_scenes_applied():
             return False, '没有设置替换'
         return self.sw.needs_update(swaps)
 
@@ -1440,7 +2465,7 @@ class Backend:
             raise ApiError('演示模式不能切换帧率')
         if not g:
             raise ApiError('请先选择影之诗的安装目录')
-        if self.running or fps.game_running(g):
+        if self._game_busy() or fps.game_running(g):
             raise ApiError('游戏正在运行，请先完全退出游戏再切换帧率', 409)
         self._fps_switch(bool(on))
         return self.state()
@@ -1527,7 +2552,7 @@ class Backend:
             raise ApiError('找不到游戏自带的 libnative.dll（应在 …_Data\\Plugins\\x86_64 下）')
         if self.task:
             raise ApiError('正在执行：' + self.task['label'] + '，请稍候', 409)
-        if self.running or game_running():
+        if self._game_busy() or game_running():
             raise ApiError('游戏正在运行，请先完全退出游戏再自动获取口令', 409)
         dat = os.path.join(os.path.dirname(meta), 'dat')
         if not os.path.isdir(dat):
@@ -1710,30 +2735,59 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith('/api/'):
                 self._touch()
                 if path == '/api/ping':
-                    return self._json({'app': APP_ID, 'version': VERSION})
+                    return self._json({'app': APP_ID, 'version': VERSION, 'build': build_id()})
                 if path == '/api/state':
                     return self._json(b.state())
                 if path == '/api/skins':
                     return self._json(b.skins_payload())
                 if path == '/api/homes':
                     return self._json(b.homes_payload())
+                if path == '/api/sleeve_list':
+                    return self._json(b.sleeves_payload())
                 if path == '/api/card_styles':
                     return self._json(b.card_styles_payload())
+                if path == '/api/names':
+                    return self._json(b.names_payload())
+                if path == '/api/avatar_thumb':
+                    nm = (qs.get('name') or [''])[0]
+                    return self._send(200, b.avatar_thumb_bytes(nm), 'image/webp', {'Cache-Control': 'no-store'})
+                if path == '/api/avatar':
+                    return self._json(b.avatar_payload())
+
                 if path == '/api/card_faces':
                     return self._json(b.card_faces_payload())
                 if path == '/api/cards':
                     return self._json(b.cards_payload())
                 if path == '/api/log':
                     return self._json(b.logs_after(int((qs.get('after') or ['0'])[0] or 0)))
+                if path == '/api/log/export':
+                    txt = b.export_logs().encode('utf-8-sig')
+                    fname = f'svwb-toolbox-log-{time.strftime("%Y%m%d-%H%M%S")}.txt'
+                    return self._send(200, txt, 'text/plain; charset=utf-8', {
+                        'Cache-Control': 'no-store',
+                        'Content-Disposition': f'attachment; filename="{fname}"',
+                    })
                 if path == '/api/preview':
                     return self._json(b.preview((qs.get('target') or [''])[0], (qs.get('source') or [''])[0]))
                 if path == '/api/profiles':
                     return self._json(b.profiles())
+                if path == '/api/groups':
+                    return self._json(b.apply_groups())
                 if path == '/api/detect':
                     return self._json({'dirs': b.detect()})
                 if path == '/api/classic':
                     return self._json(b.classic_payload())
+                if path == '/api/mods':
+                    return self._json(b.mods_payload())
                 raise ApiError('未知接口', 404)
+            m = re.fullmatch(r'/img/mod/(m_[A-Za-z0-9_-]+)', path)
+            if m:
+                p = thirdmod.thumb_path(b._mods_dir(), m.group(1))
+                if not p:
+                    return self._send(404, b'', 'image/webp', {'Cache-Control': 'no-cache'})
+                with open(p, 'rb') as fp:
+                    ctype = 'image/png' if p.endswith('.png') else 'image/webp'
+                    return self._send(200, fp.read(), ctype, {'Cache-Control': 'max-age=86400'})
             m = re.fullmatch(r'/classic/([a-z]+)/(\d{1,10})\.webp', path)
             if m:
                 data = b.classic_image(m.group(2), m.group(1))
@@ -1746,7 +2800,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, b'', 'text/plain')
                 with open(f, 'rb') as fp:
                     return self._send(200, fp.read(), ctype, {'Cache-Control': 'no-cache'})
-            m = re.fullmatch(r'/img/([a-z]+)/(\d{1,10})(?:\.webp)?', path)
+            m = re.fullmatch(r'/img/customcard/([A-Za-z0-9_.-]+\.(?:png|jpg|jpeg|webp|bmp))', path)
+            if m:
+                p = b.custom_card_file(m.group(1))
+                if not p:
+                    return self._send(404, b'', 'image/png', {'Cache-Control': 'no-cache'})
+                with open(p, 'rb') as fp:
+                    return self._send(200, fp.read(), 'image/png', {'Cache-Control': 'max-age=86400'})
+            m = re.fullmatch(r'/img/([a-z]+)/((?:c1_)?\d{1,10})(?:\.webp)?', path)
             if m:
                 return self._image(m.group(1), m.group(2))
             return self._static(path)
@@ -1826,14 +2887,33 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.set_classic(body.get('pairs')))
             if path == '/api/home_swaps':
                 return self._json(b.set_home_swaps(body.get('pairs')))
+            if path == '/api/sleeves':
+                return self._json(b.set_sleeves(body.get('pairs')))
+            if path == '/api/sleeve1/import':
+                return self._json(b.import_sleeve1(body.get('path')))
             if path == '/api/card_faces':
                 return self._json(b.set_card_faces(body.get('pairs')))
+            if path == '/api/custom_cards':
+                return self._json(b.set_custom_cards(body))
+            if path == '/api/mods/import':
+                return self._json(b.import_mod(body))
+            if path == '/api/mods/plan':
+                return self._json(b.set_mods_plan(body.get('items')))
+            if path == '/api/mods/act':
+                return self._json(b.mod_action(body))
             if path == '/api/card_style':
-                return self._json(b.set_card_style(body.get('styles'), body.get('keepVoice'), body.get('voice')))
+                return self._json(b.set_card_style(body.get('styles'), body.get('keepVoice'), body.get('voice'),
+                                                   body.get('frame')))
+            if path == '/api/names':
+                return self._json(b.set_names(body.get('names')))
+            if path == '/api/avatar':
+                return self._json(b.set_avatar(body.get('list')))
             if path == '/api/card_art':
                 return self._json(b.set_card_art(body.get('ids'), body.get('quiet')))
+            if path == '/api/foil_scenes':
+                return self._json(b.set_foil_scenes(body.get('scenes')))
             if path == '/api/apply':
-                return self._json(b.apply())
+                return self._json(b.apply(body.get('groups')))
             if path == '/api/revert':
                 return self._json(b.revert(clear_plan=body.get('clearPlan', True)))
             if path == '/api/check':
@@ -1869,6 +2949,14 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+
+    def handle_error(self, request, client_address):
+        # 页面刷新/关闭时浏览器会直接掐断正在处理的请求（10053/10054），
+        # 这是正常现象，别把 traceback 写进日志刷屏（2026-12-03 用户报每次替换都有一堆）。
+        ex = sys.exc_info()[1]
+        if isinstance(ex, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
 
 
 # ======================================================================= window
@@ -1926,12 +3014,76 @@ def open_window(url, data_dir):
     return None
 
 
-def _ping(port):
+def close_window(proc):
+    """关掉 open_window 开的浏览器窗口（连同它的子进程）。
+
+    不关的话：后台退出（关程序、更新、被新实例接管）以后那个窗口还留着，
+    页面只会反复显示“与工具后台的连接中断 / 已重新连接到后台”，像出了故障一样。
+    """
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    try:
+        subprocess.run(['taskkill', '/PID', str(proc.pid), '/T', '/F'],
+                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        return
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+
+
+def build_id():
+    """这一份程序的打包标识：exe 的大小和修改时间（源码运行时是版本号）。同版本号重新打包也能区分。"""
+    if getattr(sys, 'frozen', False):
+        try:
+            st = os.stat(sys.executable)
+            return f'{VERSION}-{st.st_size}-{int(st.st_mtime)}'
+        except OSError:
+            pass
+    return VERSION
+
+
+def _ping_info(port):
     try:
         with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/ping', timeout=1.5) as r:
-            return json.loads(r.read().decode('utf-8')).get('app') == APP_ID
+            d = json.loads(r.read().decode('utf-8'))
+            return d if d.get('app') == APP_ID else None
+    except Exception:
+        return None
+
+
+def _ping(port):
+    return _ping_info(port) is not None
+
+
+def _replace_old_instance(port):
+    """已经开着的是另一份程序（比如 exe 换成了新打包的、旧的还在后台）：没在替换的话让它退出，返回 True 由这份接手。
+    旧的正在替换/还原就不打断，返回 False（照旧只开个窗口连过去）。"""
+    info = _ping_info(port)
+    if not info or info.get('build') == build_id():
+        return False
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/state', timeout=3) as r:
+            if json.loads(r.read().decode('utf-8')).get('task'):
+                return False
+        req = urllib.request.Request(f'http://127.0.0.1:{port}/api/quit', data=b'{}', method='POST',
+                                     headers={'Content-Type': 'application/json'})
+        urllib.request.urlopen(req, timeout=3).read()
     except Exception:
         return False
+    for _ in range(40):                   # 等旧的让出端口
+        time.sleep(0.25)
+        if not _ping(port):
+            return True
+    return False
 
 
 # ======================================================================= 自动更新后重启
@@ -2025,6 +3177,67 @@ def launch_exe(exe, args, log_path=None):
             log.close()
 
 
+def _alt_tmp_dir(need_gb=2.0):
+    """临时目录所在盘空间不够时换一个：优先 exe 所在盘，其次剩余空间最多的本地盘。返回可写的目录或 None。"""
+    import shutil
+    import string
+    import tempfile
+    cur = os.path.splitdrive(os.path.abspath(tempfile.gettempdir()))[0].upper()
+    cands = [os.path.join(app_dir(), 'svtoolbox_tmp')]
+    drives = []
+    for c in string.ascii_uppercase[2:]:
+        root = c + ':' + os.sep
+        try:
+            drives.append((shutil.disk_usage(root).free, root))
+        except OSError:
+            pass
+    cands += [os.path.join(r, 'svtoolbox_tmp') for _f, r in sorted(drives, reverse=True)]
+    for d in cands:
+        if os.path.splitdrive(d)[0].upper() == cur:
+            continue
+        free = _free_gb(os.path.splitdrive(d)[0] + os.sep)
+        if free is None or free < need_gb:
+            continue
+        try:
+            os.makedirs(d, exist_ok=True)
+            if _writable(d):
+                return d
+        except OSError:
+            pass
+    return None
+
+
+def relaunch_with_alt_tmp(argv=None):
+    """单文件 exe 每次启动都把组件解压到临时目录（默认在 C 盘）。C 盘满了会解压不全，之后替换时一堆
+    「No module named 'etcpak._etcpak_none'」/「xxhash._xxhash」（2026-12-04 两位用户的日志，85 项全部失败）。
+    这里在启动最早检查：组件加载不了、或临时目录所在盘不到 1 GB，就把 TMP/TEMP 指到别的盘（exe 所在盘优先）
+    重新启动自己，新进程会解压到那里。只重启一次（SVWB_ALT_TMP 标记），换不了就照常启动，由界面顶部提示。
+    返回 True 表示已经启动了新进程、本进程应直接退出。"""
+    if not getattr(sys, 'frozen', False) or os.name != 'nt' or os.environ.get('SVWB_ALT_TMP'):
+        return False
+    import tempfile
+    free = _free_gb(tempfile.gettempdir())
+    try:
+        bad = check_components()
+    except Exception as ex:
+        bad = [repr(ex)]
+    if not bad and (free is None or free >= 1.0):
+        return False
+    alt = _alt_tmp_dir()
+    if not alt:
+        return False
+    env = clean_env()                             # 已带 PYINSTALLER_RESET_ENVIRONMENT=1：新进程重新解压
+    env['TMP'] = env['TEMP'] = alt
+    env['SVWB_ALT_TMP'] = alt
+    try:
+        subprocess.Popen([sys.executable] + list(sys.argv[1:] if argv is None else argv), env=env,
+                         cwd=os.path.dirname(sys.executable), close_fds=True,
+                         creationflags=0x00000008 | 0x00000200)
+        return True
+    except OSError:
+        return False
+
+
 def cleanup_old_exe():
     """删掉自动更新留下的旧版本（xxx.exe.old）和没下完的文件。旧进程可能还没完全退出，多试几次。"""
     exe = sys.executable
@@ -2053,6 +3266,15 @@ def selftest(args):
     out = os.path.join(data_dir, 'selftest.txt')
     lines = [f'{APP_NAME} v{VERSION} 自检 {time.strftime("%Y-%m-%d %H:%M:%S")}', f'frozen={getattr(sys, "frozen", False)}',
              f'python={sys.version}']
+    try:
+        from . import xxforge, wwvorbis, classic as _classic
+        cp = Backend(data_dir)._load_cfg().get('classic_pack')
+        emb_idle = bool(cp and os.path.isfile(cp) and _classic.Pack(cp).meta.get('idle'))
+        lines.append(f'xxclaw={"有" if xxforge._claw_dll() else "没有"} wb_fx={"有" if _classic._wb_fx_zip() else "没有"} '
+                     f'vorbis={"有" if wwvorbis.available() else "没有"} classic_bg={"有" if _classic._classic_bg_zip() else "没有"} classic_pfx={"有" if _classic._classic_pfx_zip() else "没有"} '
+                     f'classic_idle={"有(内嵌)" if emb_idle else "有" if _classic._classic_idle_zip() else "没有"}')
+    except Exception as ex:
+        lines.append(f'xxclaw/wb_fx 检查失败：{ex!r}')
     try:
         game = args.game or Backend(data_dir)._load_cfg().get('game_dir') or (detect_game_dirs() or [''])[0]
         lines.append(f'game={game}')
@@ -2209,6 +3431,8 @@ def main(argv=None):
     args, _unknown = ap.parse_known_args(argv)     # 不认识的参数忽略（自动更新时新旧版本互相启动）
     if args.selftest:
         return selftest(args)
+    if relaunch_with_alt_tmp(argv):
+        return                                    # 已换到空间够的盘重新启动
     restarted = os.environ.pop('SVWB_RESTARTED', '') == '1'      # 自动更新后由旧版本启动
     os.environ.pop('PYINSTALLER_RESET_ENVIRONMENT', None)
     if getattr(sys, 'frozen', False):
@@ -2228,8 +3452,11 @@ def main(argv=None):
             pass
 
     port = args.port or PREFERRED_PORT
-    if not args.port and _ping(port):
-        # 已经开着一个了：直接再打开一个窗口
+    # 后台自动化（--no-browser，脚本/自检用）不许抢正在用的窗口实例：端口被占就另开一个端口，
+    # 否则每跑一次脚本都会把用户开着的工具箱后台踢掉（窗口里就会不停弹“连接中断 / 已重新连接”）。
+    if (not args.port and not args.no_browser and _ping(port)
+            and not _replace_old_instance(port)):
+        # 已经开着一个（同一份程序，或旧的正在替换中）：直接再打开一个窗口
         open_window(f'http://127.0.0.1:{port}/', data_dir)
         return
     httpd = None
@@ -2252,6 +3479,8 @@ def main(argv=None):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{port}/'
     backend.log(f'{APP_NAME} v{VERSION} 已启动' + ('（演示模式：不会写入游戏文件）' if args.demo else ''), 'info')
+    if os.environ.get('SVWB_ALT_TMP'):
+        backend.log(f'C 盘空间不够或组件没解压完整，这次把临时文件放到了 {os.environ["SVWB_ALT_TMP"]}（自动选的空间够的盘）', 'warn')
 
     # 载入游戏目录：命令行 > 上次使用 > 自动检测
     try:
@@ -2283,22 +3512,31 @@ def main(argv=None):
                 time.sleep(0.25)
         if not (restarted and backend.last_seen > t0):
             proc = open_window(url, data_dir)
+            backend.win_proc = proc
         started = time.time()
         while not backend.quit_event.wait(1.0):
             idle = time.time() - backend.last_seen
-            if proc is not None and proc.poll() is None:
-                continue                      # 窗口还开着
             if time.time() - started < 20:
                 continue                      # 给窗口启动/握手留时间
             if backend.task:
                 continue                      # 正在替换时不退出
-            if backend.bye_at and idle > 6:
-                break                         # 页面关闭了且没有新的心跳
-            if proc is not None and idle > 10:
-                break                         # 窗口进程已退出
-            if proc is None and idle > 600:
-                break                         # 默认浏览器模式：10 分钟没有心跳
+            # 窗口是不是还开着，以页面心跳为准，不看那个浏览器进程：
+            # Edge/Chrome 用 --app 打开时会把手上的活交给已经存在的浏览器进程，
+            # 我们 spawn 的进程马上退出，proc.poll() 却会在窗口好好开着时报“已退出”。
+            # 旧逻辑据此 10 秒没心跳就自杀，用户最小化/切走一会儿后台就没了
+            # （2026-12-03 01:33 用户：替换完窗口还在，但工具提示连不上后台）。
+            bye_idle = 15
+            live_idle = 600        # 页面被 Edge 压到后台时轮询会被降频，阈值放宽到 10 分钟
+            if backend.bye_at and idle > bye_idle:
+                backend.log(f'后台退出：页面已关闭（{idle:.0f}s 没有心跳）', 'info')
+                break
+            if idle > live_idle:
+                backend.log(f'后台退出：{idle:.0f}s 没有心跳'
+                            + ('（默认浏览器模式）' if proc is None else ''), 'info')
+                break
     backend.quit_event.set()
+    # 退出前把自己开的窗口关掉，别让窗口留下来一直弹“连接中断”
+    close_window(getattr(backend, 'win_proc', None))
     httpd.shutdown()
 
 

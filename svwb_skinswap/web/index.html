@@ -92,9 +92,14 @@
       <button class="tab on" type="button" data-tab="skin"><svg class="ico"><use href="#i-crown"/></svg><span class="tab-label">主战者换皮</span></button>
       <button class="tab" type="button" data-tab="art"><svg class="ico"><use href="#i-card"/></svg><span class="tab-label">卡面异画</span><i class="tab-dot" id="dotArt" hidden></i></button>
       <button class="tab" type="button" data-tab="style"><svg class="ico"><use href="#i-palette"/></svg><span class="tab-label">卡牌风格</span><i class="tab-dot" id="dotStyle" hidden></i></button>
+      <button class="tab" type="button" data-tab="name"><svg class="ico"><use href="#i-save"/></svg><span class="tab-label">卡牌改名</span><i class="tab-dot" id="dotName" hidden></i></button>
+      <button class="tab" type="button" data-tab="avatar"><svg class="ico"><use href="#i-folder"/></svg><span class="tab-label">乐园小人</span></button>
       <button class="tab" type="button" data-tab="face"><svg class="ico"><use href="#i-swap"/></svg><span class="tab-label">卡面互换</span><i class="tab-dot" id="dotFace" hidden></i></button>
+      <button class="tab" type="button" data-tab="customcard"><svg class="ico"><use href="#i-card"/></svg><span class="tab-label">自定义卡面</span><i class="tab-dot" id="dotCustomCard" hidden></i></button>
       <button class="tab" type="button" data-tab="home"><svg class="ico"><use href="#i-home"/></svg><span class="tab-label">主页插画</span><i class="tab-dot" id="dotHome" hidden></i></button>
-      <button class="tab" type="button" data-tab="classic" hidden><svg class="ico"><use href="#i-c0"/></svg><span class="tab-label">一代主战者</span><i class="tab-dot" id="dotClassic" hidden></i></button>
+      <button class="tab" type="button" data-tab="sleeve"><svg class="ico"><use href="#i-card"/></svg><span class="tab-label">卡背</span><i class="tab-dot" id="dotSleeve" hidden></i></button>
+      <button class="tab" type="button" data-tab="mods"><svg class="ico"><use href="#i-folder"/></svg><span class="tab-label">第三方 Mod</span><i class="tab-dot" id="dotMods" hidden></i></button>
+      <button class="tab" type="button" data-tab="classic"><svg class="ico"><use href="#i-c0"/></svg><span class="tab-label">一代主战者</span><i class="tab-dot" id="dotClassic" hidden></i></button>
       <button class="tab tab-settings" type="button" data-tab="settings"><svg class="ico"><use href="#i-gear"/></svg><span class="tab-label">设置</span></button>
     </nav>
   </aside>
@@ -111,6 +116,10 @@
   <div class="banner banner-danger" id="bannerRunning" hidden>
     <svg class="ico"><use href="#i-game"/></svg>
     <span>检测到游戏正在运行（<b id="runningName"></b>）。替换和还原需要先完全退出游戏。</span>
+  </div>
+  <div class="banner banner-danger" id="bannerEnv" hidden>
+    <svg class="ico"><use href="#i-warn"/></svg>
+    <span id="envText"></span>
   </div>
   <div class="banner banner-danger" id="bannerMeta" hidden>
     <svg class="ico"><use href="#i-warn"/></svg>
@@ -231,6 +240,66 @@
             <span class="prof-hint">导出的配置文件可以发给别人，或者换电脑时导入。</span>
           </div>
         </div>
+
+        <div class="set-card" id="setLogs">
+          <h3><svg class="ico"><use href="#i-log"/></svg>日志与诊断</h3>
+          <div class="set-row">
+            <div class="set-text"><b>导出最近日志</b><small id="logExportNote">把最近的运行记录、环境信息和详细报错保存成文本文件（.txt），方便排查或反馈问题</small></div>
+            <div class="bg-acts">
+              <button class="btn btn-sm btn-ghost" id="btnLogExport" type="button">导出最近日志…</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ---------- 替换方案详情（右边「替换方案」点开后在这里放大显示） ---------- -->
+    <section class="pane pane-plan" id="pane-plan" hidden aria-label="替换方案">
+      <div class="plan-scroll">
+        <div class="plan-head">
+          <button class="btn btn-ghost btn-sm" id="planBack" type="button"><svg class="ico back"><use href="#i-arrow"/></svg>返回</button>
+          <h2 class="settings-title">替换方案</h2>
+          <div class="dirty" id="dirtyTag" hidden><span class="pulse"></span>有未应用的修改</div>
+        </div>
+        <div class="set-card plan-card">
+          <h3><svg class="ico"><use href="#i-crown"/></svg>主战者换皮<span class="plan-count" id="planCount"></span></h3>
+          <div class="plan-list" id="planList"></div>
+          <div class="plan-empty" id="planEmpty">还没有替换方案。在「主战者换皮」里选好两侧的皮肤后点「加入替换方案」。</div>
+        </div>
+        <div class="plan-bars">
+          <div class="cardart-bar" id="cardArtBar">
+            <div class="cardart-text"><b>卡面异画</b><span id="cardArtSum">把普通卡显示成带动画的高级异画</span></div>
+            <button class="btn btn-ghost btn-sm" id="btnCardArt" type="button" data-goto="art">去设置</button>
+          </div>
+          <div class="cardart-bar" id="cardStyleBar">
+            <div class="cardart-text"><b>卡牌风格</b><span id="cardStyleSum">把卡显示成联动、Q 版等其它卡牌风格</span></div>
+            <button class="btn btn-ghost btn-sm" id="btnCardStyle" type="button" data-goto="style">去设置</button>
+          </div>
+          <div class="cardart-bar" id="faceBar">
+            <div class="cardart-text"><b>卡面互换</b><span id="faceSum">把任意一张卡显示成另一张卡的卡面</span></div>
+            <button class="btn btn-ghost btn-sm" id="btnFace" type="button" data-goto="face">去设置</button>
+          </div>
+          <div class="cardart-bar" id="customCardBar">
+            <div class="cardart-text"><b>自定义卡面</b><span id="customCardSum">用自己上传的图片替换指定卡牌的原图卡面</span></div>
+            <button class="btn btn-ghost btn-sm" id="btnCustomCard" type="button" data-goto="customcard">去设置</button>
+          </div>
+          <div class="cardart-bar" id="homeBar">
+            <div class="cardart-text"><b>主页插画</b><span id="homeSum">把你装备的主页插画显示成其它任意一张</span></div>
+            <button class="btn btn-ghost btn-sm" id="btnHome" type="button" data-goto="home">去设置</button>
+          </div>
+          <div class="cardart-bar" id="sleeveBar">
+            <div class="cardart-text"><b>卡背</b><span id="sleeveSum">把你装备的卡背显示成其它任意一个</span></div>
+            <button class="btn btn-ghost btn-sm" id="btnSleeve" type="button" data-goto="sleeve">去设置</button>
+          </div>
+          <div class="cardart-bar" id="modsBar">
+            <div class="cardart-text"><b>第三方 Mod</b><span id="modsSum">导入外部主战者 Mod 自动扫描并指定目标主战者</span></div>
+            <button class="btn btn-ghost btn-sm" id="btnMods" type="button" data-goto="mods">去设置</button>
+          </div>
+          <div class="cardart-bar" id="classicBar">
+            <div class="cardart-text"><b>一代主战者</b><span id="classicSum">把怀旧服（初代）的主战者放进二代使用</span></div>
+            <button class="btn btn-ghost btn-sm" id="btnClassic" type="button" data-goto="classic">去设置</button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -283,36 +352,16 @@
       </div>
 
       <div class="stage-actions">
-        <div class="plan">
-          <div class="card-head">
-            <div class="card-title">替换方案</div>
-            <div class="dirty" id="dirtyTag" hidden><span class="pulse"></span>有未应用的修改</div>
-          </div>
-          <div class="plan-list" id="planList"></div>
-          <div class="plan-empty" id="planEmpty">还没有替换方案。选好两侧的皮肤后点「加入替换方案」。</div>
-        </div>
-        <div class="cardart-bar" id="cardArtBar">
-          <div class="cardart-text"><b>卡面异画</b><span id="cardArtSum">把普通卡显示成带动画的高级异画</span></div>
-          <button class="btn btn-ghost btn-sm" id="btnCardArt" type="button" data-goto="art">去设置</button>
-        </div>
-        <div class="cardart-bar" id="cardStyleBar">
-          <div class="cardart-text"><b>卡牌风格</b><span id="cardStyleSum">把卡显示成联动、Q 版等其它卡牌风格</span></div>
-          <button class="btn btn-ghost btn-sm" id="btnCardStyle" type="button" data-goto="style">去设置</button>
-        </div>
-        <div class="cardart-bar" id="faceBar">
-          <div class="cardart-text"><b>卡面互换</b><span id="faceSum">把任意一张卡显示成另一张卡的卡面</span></div>
-          <button class="btn btn-ghost btn-sm" id="btnFace" type="button" data-goto="face">去设置</button>
-        </div>
-        <div class="cardart-bar" id="homeBar">
-          <div class="cardart-text"><b>主页插画</b><span id="homeSum">把你装备的主页插画显示成其它任意一张</span></div>
-          <button class="btn btn-ghost btn-sm" id="btnHome" type="button" data-goto="home">去设置</button>
-        </div>
-        <div class="cardart-bar" id="classicBar" hidden>
-          <div class="cardart-text"><b>一代主战者</b><span id="classicSum">把怀旧服（初代）的主战者放进二代使用</span></div>
-          <button class="btn btn-ghost btn-sm" id="btnClassic" type="button" data-goto="classic">去设置</button>
-        </div>
+        <!-- 全部替换方案折叠成这一项，点开在左边放大显示（面板 #pane-plan） -->
+        <button class="plan-summary" id="planSummary" type="button" title="点击在左边查看全部替换方案">
+          <span class="ps-icon"><svg class="ico"><use href="#i-check"/></svg></span>
+          <span class="ps-text"><b>替换方案</b><span id="planSumText">还没有替换方案</span></span>
+          <span class="dirty" id="planSumDirty" hidden><span class="pulse"></span>未应用</span>
+          <svg class="ico ps-go"><use href="#i-arrow"/></svg>
+        </button>
         <button class="btn btn-gold btn-lg" id="btnApply" type="button"><svg class="ico"><use href="#i-bolt"/></svg><span id="applyText">一键替换</span></button>
         <button class="btn btn-danger-ghost" id="btnRevert" type="button"><svg class="ico"><use href="#i-undo"/></svg>全部还原</button>
+        <button class="btn btn-ghost btn-sm stage-pick" id="btnPick" type="button" title="列出所有替换，只替换勾选的几项（其它的保持现在游戏里的样子，比一键替换快）"><svg class="ico"><use href="#i-check"/></svg>只替换选中的…</button>
         <p class="fineprint">只在你的电脑上生效，对手看到的仍是你实际装备的皮肤。替换或还原前请先完全退出游戏。</p>
         <div class="ver-row"><span>当前版本</span><button id="verChip" class="ver-chip" type="button" title="检查 GitHub 上有没有新版本"><span class="ver-dot"></span><span id="verText">v—</span></button></div>
       </div>
@@ -374,6 +423,26 @@
     </div>
   </div>
 
+  <!-- ================= 只替换选中的 ================= -->
+  <div class="overlay" id="pickOverlay" hidden>
+    <div class="dialog dialog-pick" role="dialog" aria-modal="true" aria-labelledby="pickTitle">
+      <h2 id="pickTitle">选择要替换的项</h2>
+      <p class="dialog-sub">只还原并重新生成勾选的项，没勾的保持现在游戏里的样子，比「一键替换」快。
+        字幕、进化方式等共用的主数据每次都会按完整方案重新计算。</p>
+      <div class="pick-tools">
+        <button class="btn btn-ghost btn-sm" id="pickAll" type="button">全选</button>
+        <button class="btn btn-ghost btn-sm" id="pickChanged" type="button">只选有改动的</button>
+        <button class="btn btn-ghost btn-sm" id="pickNone" type="button">全不选</button>
+        <span class="pick-count" id="pickCount"></span>
+      </div>
+      <div class="pick-list" id="pickList"></div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="pickNo" type="button">取消</button>
+        <button class="btn btn-gold" id="pickYes" type="button"><svg class="ico"><use href="#i-bolt"/></svg><span id="pickYesText">替换选中的</span></button>
+      </div>
+    </div>
+  </div>
+
   <!-- ================= 国际服口令 ================= -->
   <div class="overlay" id="intlOverlay" hidden>
     <div class="dialog dialog-confirm" role="alertdialog" aria-modal="true" aria-labelledby="intlTitle">
@@ -421,6 +490,20 @@
     <div class="dialog dialog-cards" role="dialog" aria-modal="true" aria-labelledby="cardTitle">
       <h2 id="cardTitle">卡面换成动态异画</h2>
       <p class="dialog-sub">勾选的卡，普通版和闪卡版都会显示成它的高级异画（带动画和专属登场特效）。只改你电脑上的显示，卡牌本身和对手看到的都不变。为了让人物动画显示出来，会改一处游戏代码，「全部还原」时一起恢复。勾选后可以用右边的「入场立绘」按钮单独关掉这张卡打出时的异画专属登场演出。改动自动保存，点右边的「一键替换」生效。</p>
+      <div class="foil-panel" id="foilPanel">
+        <label class="foil-main">
+          <input type="checkbox" id="foilEnable">
+          <b>全部普通卡显示为官方闪卡（金色卡名 + 动态卡面 + 全金卡组局内发光）</b>
+          <span class="foil-tag">不影响抽卡包</span>
+        </label>
+        <div class="foil-scenes" id="foilScenesWrap">
+          <span class="foil-scenes-lbl">生效场景：</span>
+          <label title="战斗中的手牌金字与动态卡面、场上随从与护符动态，以及全金卡组对局落牌与己方牌堆常驻金光环"><input type="checkbox" name="foilScene" value="battle">战斗中</label>
+          <label title="查看与编辑牌组时的 3D 预览大卡金字与动态效果、牌组列表金字"><input type="checkbox" name="foilScene" value="deck">查看与编辑牌组</label>
+          <label title="收藏图鉴 2D 列表、卡牌详情 3D 大卡与描述栏金字与动态效果"><input type="checkbox" name="foilScene" value="collection">收藏与卡牌详情</label>
+        </div>
+        <div class="foil-note" id="foilNote">仅修改所选场景的客户端视觉效果，100% 不影响抽卡包开包、分解合成与对手视角；改动后点右边的「一键替换」生效。</div>
+      </div>
       <div class="card-tools">
         <input id="cardSearch" type="text" placeholder="搜索卡名" spellcheck="false">
         <span class="card-count" id="cardCount"></span>
@@ -436,16 +519,69 @@
   <div class="overlay" id="styleOverlay" hidden>
     <div class="dialog dialog-cards dialog-styles" role="dialog" aria-modal="true" aria-labelledby="styleTitle">
       <h2 id="styleTitle">换成其它卡牌风格</h2>
-      <p class="dialog-sub">每张卡点一下想要的风格（不用拥有这个风格）。普通版、闪卡版都会换成它。只改你电脑上的显示，卡牌本身和对手看到的都不变。同一张卡也选了「卡面异画」时以异画为准。标着「暗金框」的风格在游戏里另有暗金卡框版，卡框要真正拥有才显示，这里只换插画。标着「语音」的风格带专属语音，默认跟着换，可以在卡名下改回原版语音。改动自动保存，点右边的「一键替换」生效。</p>
+      <p class="dialog-sub">每张卡点一下想要的风格（不用拥有这个风格）。普通版、闪卡版都会换成它。只改你电脑上的显示，卡牌本身和对手看到的都不变。同一张卡也选了「卡面异画」时以异画为准。想连卡框一起变成暗金框，勾下面工具条里的「暗金卡框」，会给官方有暗金框版本的卡显示暗金框（其它卡保持默认银色框）。标着「语音」的风格带专属语音，默认跟着换，可以在卡名下改回原版语音。改动自动保存，点右边的「一键替换」生效。</p>
       <div class="card-tools">
         <input id="styleSearch" type="text" placeholder="搜索卡名" spellcheck="false">
         <label class="style-only" title="关掉后，所有选了风格的卡都只换卡面和特效，语音保留这张卡原来的"><input type="checkbox" id="styleVoiceAll">风格语音也一起换</label>
+        <label class="style-only" title="给官方有暗金框版本的卡显示暗金框，其它卡保持默认。官方暗金框的形状改不了，只换颜色质感；在游戏里要完全退出再替换。"><input type="checkbox" id="styleGoldFrame">暗金卡框</label>
         <label class="style-only"><input type="checkbox" id="styleOnlySel">只看已选</label>
         <span class="card-count" id="styleCount"></span>
       </div>
       <div class="style-list" id="styleList"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌风格…</div></div>
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="styleClear" type="button">全部恢复原版</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 卡牌改名 ================= -->
+  <div class="overlay" id="nameOverlay" hidden>
+    <div class="dialog dialog-cards" role="dialog" aria-modal="true" aria-labelledby="nameTitle">
+      <h2 id="nameTitle">卡牌改名</h2>
+      <p class="dialog-sub">把卡名改成你想要的文字。只改你电脑上的显示，卡牌本身和对手看到的都不变；同一张卡的普通版、闪卡版、异画都用同一个名字。改动自动保存，点右边的「一键替换」生效，「全部还原」恢复原名。</p>
+      <div class="card-tools">
+        <input id="nameSearch" type="text" placeholder="搜索卡名或卡牌 ID" spellcheck="false">
+        <span class="card-count" id="nameCount"></span>
+      </div>
+      <div class="style-list" id="nameList"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌…</div></div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="nameClear" type="button">全部恢复原名</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 乐园小人 ================= -->
+  <div class="overlay" id="avatarOverlay" hidden>
+    <div class="dialog dialog-cards" role="dialog" aria-modal="true" aria-labelledby="avatarTitle">
+      <h2 id="avatarTitle">乐园小人</h2>
+      <p class="dialog-sub">乐园里的变身套装：先在上面一排点你穿着的套装，再在下面一排点想让它显示成的套装，然后点「加入」。以后穿这套时，小人的模型、配色、体型和语音动作都会显示成另一套。名字和游戏里一致；标「未上架」的是游戏数据里有、但还没开放获取的套装。只改你电脑上的显示，改动自动保存，点右边的「一键替换」生效，「全部还原」恢复。</p>
+      <div class="avatar-costume" id="avatarCostume">
+        <div class="avatar-costume-row">
+          <b>穿着的套装</b>
+          <div class="avatar-thumbs" id="avatarSrcGrid"><div class="detected-loading"><div class="spinner"></div>正在读取套装…</div></div>
+        </div>
+        <div class="avatar-costume-row">
+          <b>显示成</b>
+          <div class="avatar-thumbs" id="avatarDstGrid"></div>
+        </div>
+        <div class="home-pick avatar-costume-act">
+          <span class="avatar-pick-text" id="avatarPickText"></span>
+          <button type="button" class="btn btn-gold btn-sm" id="avatarAdd">加入</button>
+        </div>
+      </div>
+      <details class="avatar-parts" id="avatarParts">
+        <summary>其它部位（发型、上衣、鞋子……按模型名替换）</summary>
+        <div class="home-pick" id="avatarRow">
+          <select id="avatarSlot" class="face-class" aria-label="部位"></select>
+          <select id="avatarSrc" class="face-class" aria-label="原模型"></select>
+          <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
+          <select id="avatarDst" class="face-class" aria-label="显示成"></select>
+          <button type="button" class="btn btn-ghost btn-sm" id="avatarPartAdd">加入</button>
+        </div>
+      </details>
+      <div class="home-pairs" id="avatarList"></div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="avatarClear" type="button">全部清空</button>
       </div>
     </div>
   </div>
@@ -480,6 +616,75 @@
     </div>
   </div>
 
+  <!-- ================= 自定义卡面 ================= -->
+  <div class="overlay" id="customCardOverlay" hidden>
+    <div class="dialog dialog-cards dialog-home dialog-customcard" role="dialog" aria-modal="true" aria-labelledby="customCardTitle">
+      <h2 id="customCardTitle">自定义卡面</h2>
+      <p class="dialog-sub">选择下面的任意卡牌，把自己的图片（JPG / PNG / WebP / BMP）直接画进它的高清原图、低配卡图和牌组横条里。随从支持分别为「进化前」与「进化后」传图；只传一张主图时，默认进化后也自动使用这张图。改动自动保存，点右边的「一键替换」写进游戏。</p>
+      <div class="cc-editor" id="ccEditor">
+        <div class="cc-empty" id="ccEmpty">先在下方搜索并点击一张想要自定义卡面的卡牌</div>
+        <div class="cc-panel" id="ccPanel" hidden>
+          <div class="cc-head">
+            <b id="ccCardName">-</b>
+            <span class="cc-meta" id="ccCardMeta"></span>
+            <button type="button" class="btn btn-sm btn-danger-ghost" id="ccRemoveCard" hidden>撤销这张卡的自定义</button>
+          </div>
+          <div class="cc-slots">
+            <div class="cc-slot">
+              <div class="cc-slot-title">未进化 / 主卡面</div>
+              <div class="cc-compare">
+                <div class="cc-imgbox"><span>原图</span><img id="ccOrigNorm" alt=""></div>
+                <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
+                <div class="cc-imgbox cc-imgbox-new" id="ccBoxNorm"><span>自定义</span><img id="ccNewNorm" alt="" hidden><em id="ccHintNorm">未上传</em></div>
+              </div>
+              <div class="cc-slot-acts">
+                <button type="button" class="btn btn-sm btn-violet" id="ccPickNorm">上传主图…</button>
+                <input type="file" id="ccFileNorm" accept="image/png,image/jpeg,image/webp,image/bmp" hidden>
+              </div>
+            </div>
+            <div class="cc-slot" id="ccEvoSlot" hidden>
+              <div class="cc-slot-title">进化后卡面（随从）</div>
+              <div class="cc-compare">
+                <div class="cc-imgbox"><span>原进化图</span><img id="ccOrigEvo" alt=""></div>
+                <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
+                <div class="cc-imgbox cc-imgbox-new" id="ccBoxEvo"><span>自定义</span><img id="ccNewEvo" alt="" hidden><em id="ccHintEvo">将复用主图</em></div>
+              </div>
+              <div class="cc-slot-acts">
+                <button type="button" class="btn btn-sm btn-violet" id="ccPickEvo">单独上传进化图…</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="ccClearEvo" hidden>删掉进化图</button>
+                <input type="file" id="ccFileEvo" accept="image/png,image/jpeg,image/webp,image/bmp" hidden>
+              </div>
+            </div>
+          </div>
+          <div class="cc-opts">
+            <label title="居中或聚焦裁切填满目标框，比例不会变形；完整留边则会把整张图完整放进去（两侧/上下留黑边）">
+              <span>适配方式：</span>
+              <select id="ccFit" class="face-class">
+                <option value="cover">居中裁切填满（推荐）</option>
+                <option value="contain">完整显示留黑边</option>
+              </select>
+            </label>
+            <label id="ccEvoSameWrap" title="没有单独传进化图时，进化后自动也换成本图">
+              <input type="checkbox" id="ccEvoSame" checked> 进化后也使用主图（未单独传进化图时）
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="home-pairs" id="ccPairs"></div>
+      <div class="card-tools">
+        <input id="ccSearch" type="text" placeholder="搜索卡名 / 编号" spellcheck="false">
+        <select id="ccClass" class="face-class"><option value="">全部职业</option></select>
+        <label class="style-only"><input type="checkbox" id="ccOnlySet">只看已自定义</label>
+        <label class="style-only"><input type="checkbox" id="ccToken">含衍生卡</label>
+        <span class="card-count" id="ccCount"></span>
+      </div>
+      <div class="home-grid face-grid" id="ccGrid"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌…</div></div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="ccClearAll" type="button">全部清空</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ================= 主页插画 ================= -->
   <div class="overlay" id="homeOverlay" hidden>
     <div class="dialog dialog-cards dialog-home" role="dialog" aria-modal="true" aria-labelledby="homeTitle">
@@ -503,11 +708,44 @@
     </div>
   </div>
 
+  <!-- ================= 卡背 ================= -->
+  <div class="overlay" id="sleeveOverlay" hidden>
+    <div class="dialog dialog-cards dialog-home dialog-sleeve" role="dialog" aria-modal="true" aria-labelledby="sleeveTitle">
+      <h2 id="sleeveTitle">卡背换成其它卡背</h2>
+      <p class="dialog-sub">先在游戏里给卡组装备一个你有的卡背，再在这里点它（「我装备的」，可以连点多个），然后点「想显示成」、再点想显示成的那个，点「加入」。整个卡背都会换成那个的：动态卡背的光效、遮罩也一起换过来（格子上标「动态」）。只改你电脑上的显示，对手看到的仍是你实际装备的卡背。改动自动保存，点右边的「一键替换」生效。</p>
+      <div class="home-pick">
+        <button type="button" class="home-slot" id="sleeveSlotA" data-slot="a"><small>我装备的</small><b>点下面的卡背</b></button>
+        <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
+        <button type="button" class="home-slot" id="sleeveSlotB" data-slot="b"><small>想显示成</small><b>点下面的卡背</b></button>
+        <button type="button" class="btn btn-gold btn-sm" id="sleeveAdd" disabled>加入</button>
+      </div>
+      <div class="home-pairs" id="sleevePairs"></div>
+      <div class="classic-pack" id="sleeve1Pack">
+        <span id="sleeve1Text">还没有导入一代卡背数据包（.svsleeve 文件）：导入后一代（怀旧服）的卡背也能选在「想显示成」</span>
+        <button type="button" class="btn btn-violet btn-sm" id="sleeve1Import">导入一代卡背…</button>
+      </div>
+      <div class="card-tools">
+        <input id="sleeveSearch" type="text" placeholder="搜索卡背名字（中文 / 日文）/ 编号 / 分类" spellcheck="false">
+        <select id="sleeveGen" class="face-class" aria-label="一代 / 二代">
+          <option value="">一代 + 二代</option>
+          <option value="wb">只看二代卡背</option>
+          <option value="c1">只看一代卡背</option>
+        </select>
+        <label class="sleeve-anim-only"><input type="checkbox" id="sleeveAnimOnly"> 只看动态卡背</label>
+        <span class="card-count" id="sleeveCount"></span>
+      </div>
+      <div class="home-grid sleeve-grid" id="sleeveGrid"><div class="detected-loading"><div class="spinner"></div>正在读取卡背…</div></div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="sleeveClear" type="button">全部清空</button>
+      </div>
+    </div>
+  </div>
+
   <!-- ================= 一代主战者 ================= -->
   <div class="overlay" id="classicOverlay" hidden>
     <div class="dialog dialog-cards dialog-home dialog-classic" role="dialog" aria-modal="true" aria-labelledby="classicTitle">
       <h2 id="classicTitle">一代（怀旧服）主战者</h2>
-      <p class="dialog-sub">把初代影之诗的主战者放进二代：战斗里的动画模型、匹配和选择界面的立绘、头像，以及对战语音和台词字幕都换成一代的。先在游戏里装备一个你有的皮肤（哪个都行），在这里点「我装备的」、选它，再点「换成」、选一代主战者，点「加入」。进化和超进化统一使用普通皮肤的通用效果；选的是带专属进化演出或专属边框的皮肤时（格子上标「通用进化」），这些专属效果也会换回普通的。只改你电脑上的显示，对手看到的仍是你实际装备的皮肤。改动自动保存，点右边的「一键替换」生效。</p>
+      <p class="dialog-sub">把初代影之诗的主战者放进二代：战斗里的动画模型、匹配和选择界面的立绘、头像，以及对战语音和台词字幕都换成一代的。先在游戏里装备一个你有的皮肤（哪个都行），在这里点「我装备的」、选它，再点「换成」、选一代主战者，点「加入」。进化和超进化统一使用普通皮肤的通用效果；选的是带专属进化演出或专属边框的皮肤时（格子上标「通用进化」），这些专属效果也会换回普通的。<b>想要一代主战者的边框（战斗边框、进化点框），要放到格子上标「可带边框」的豪华皮肤上</b>：只有自己独占一套专属边框的皮肤能换，普通皮肤和跟别的皮肤共用边框的不会显示一代边框（防止串到别的皮肤）。只改你电脑上的显示，对手看到的仍是你实际装备的皮肤。改动自动保存，点右边的「一键替换」生效。</p>
       <div class="classic-pack" id="classicPack">
         <span id="classicPackText">还没有导入一代主战者数据包</span>
         <button type="button" class="btn btn-violet btn-sm" id="classicImport">导入数据包…</button>
@@ -523,12 +761,52 @@
         <div class="card-tools">
           <input id="classicSearch" type="text" placeholder="搜索名字 / 编号" spellcheck="false">
           <select id="classicClass" class="face-class"><option value="">全部职业</option></select>
+          <label class="sleeve-anim-only" id="classicFrameOnlyWrap" title="一代主战者的边框只能放进「独占专属边框」的豪华皮肤：换的是那个皮肤自己的边框，不会串到别的皮肤"><input type="checkbox" id="classicFrameOnly"> 只看可带边框的皮肤</label>
           <span class="card-count" id="classicCount"></span>
         </div>
         <div class="home-grid classic-grid" id="classicGrid"></div>
       </div>
       <div class="dialog-actions">
         <button class="btn btn-ghost" id="classicClear" type="button">全部清空</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= 第三方 Mod（自定义主战者） ================= -->
+  <div class="overlay" id="modsOverlay" hidden>
+    <div class="dialog dialog-cards dialog-home dialog-mods" role="dialog" aria-modal="true" aria-labelledby="modsTitle">
+      <h2 id="modsTitle">第三方 Mod 自定义主战者</h2>
+      <p class="dialog-sub">支持导入别人做好的第三方主战者 Mod（文件夹或 .zip / .7z / .rar 压缩包，无论里面是游戏哈希文件、标准路径还是打包好的 Bundle 和 .pck 语音都会自动扫描识别）。导入后在下方选择「我拥有的目标主战者」←「第三方 Mod」，点击「加入」，再点右边的「一键替换」即可自动压缩对齐写进游戏（不修改资源索引）。</p>
+      <div class="classic-pack mod-import-bar">
+        <span id="modImportInfo">支持一键扫描文件夹、.zip（有 7-Zip 时同时支持 .7z / .rar）与跨服哈希文件</span>
+        <div class="bg-acts">
+          <button type="button" class="btn btn-violet btn-sm" id="modImportDir">扫描 Mod 文件夹…</button>
+          <button type="button" class="btn btn-violet btn-sm" id="modImportFile">扫描压缩包…</button>
+          <input type="file" id="modFileUp" accept=".zip" hidden>
+        </div>
+      </div>
+      <div class="home-pick">
+        <button type="button" class="home-slot" id="modSlotA" data-slot="a"><small>要替换的我方主战者</small><b>点下面选目标</b></button>
+        <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
+        <button type="button" class="home-slot" id="modSlotB" data-slot="b"><small>使用的第三方 Mod</small><b>点下面选 Mod</b></button>
+        <button type="button" class="btn btn-gold btn-sm" id="modAdd" disabled>加入</button>
+      </div>
+      <div class="home-pairs" id="modPairs"></div>
+      <div class="mod-split">
+        <div class="mod-col">
+          <div class="mod-col-head"><b>已导入的第三方 Mod</b><span class="card-count" id="modLibCount"></span></div>
+          <div class="mod-lib" id="modLib"><div class="pick-empty">还没有导入第三方 Mod，点上方按钮添加文件夹或压缩包</div></div>
+        </div>
+        <div class="mod-col">
+          <div class="mod-col-head">
+            <b>选择要替换的目标主战者</b>
+            <input id="modTargetSearch" type="text" placeholder="搜索目标皮肤 / 编号" spellcheck="false">
+          </div>
+          <div class="home-grid mod-target-grid" id="modTargetGrid"></div>
+        </div>
+      </div>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" id="modClearPlan" type="button">清空方案配对</button>
       </div>
     </div>
   </div>
