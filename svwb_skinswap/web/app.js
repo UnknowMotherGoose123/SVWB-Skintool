@@ -165,6 +165,8 @@ function onState(st) {
   renderFaceBar(st);
   renderCustomCardBar(st);
   renderModsBar(st);
+  renderSideCounts(st);
+  renderRightPanel(st);
   renderTask(st.task);
 
   if (st.logSeq !== S.logSeq) loadLogs();
@@ -229,7 +231,7 @@ function renderBanners(st) {
     $('#btnRestoreMeta').disabled = !!run || !!st.task;
   }
   const h = st.health;
-  const showH = !!(h && h.need && st.plan.length && !st.dirty && !st.task);
+  const showH = !!(h && h.need && st.plan.length && !st.dirty && !st.task) && S.healthHidden !== h.reason;
   $('#bannerHealth').hidden = !showH;
   if (showH) $('#healthText').textContent = `替换需要更新：${h.reason}。`;
   $('#bannerApply').disabled = !!run;
@@ -343,9 +345,10 @@ function renderGrid() {
     if (s.hasEvolve) feats.push('<span title="有进化演出"><svg class="ico"><use href="#i-evo"/></svg></span>');
     if (s.hasEvoPoint) feats.push('<span title="有进化点插图"><svg class="ico"><use href="#i-orb"/></svg></span>');
     let tag = '';
-    if (S.a === s.id) tag = '<span class="tag tag-a">我拥有的</span>';
-    else if (S.b === s.id) tag = '<span class="tag tag-b">想显示的</span>';
+    if (S.a === s.id) tag = '<span class="tag tag-a">我装备的</span>';
+    else if (S.b === s.id) tag = '<span class="tag tag-b">换成</span>';
     else if (!s.downloaded) tag = '<span class="tag tag-dl">未下载</span>';
+    else if (inPlan.has(s.id)) tag = '<span class="tag tag-plan">方案中</span>';
     b.innerHTML = `<img class="thumb" loading="lazy" decoding="async" alt="" src="/img/thumb/${s.id}">` +
       `<span class="shade"></span><span class="feats">${feats.join('')}</span>${tag}` +
       `<span class="info"><span class="nm">${esc(s.name)}</span><span class="sub"><span class="cl">${esc(s.clsName)}</span><span class="id">#${s.id}</span></span></span>`;
@@ -401,6 +404,7 @@ function setActive(slot) {
     ? '第 1 步：点选你拥有的皮肤（游戏里装备的那个）'
     : `第 2 步：点选想显示成的皮肤${a ? ` · 「${a.name}」将显示为它` : ''}`;
   renderGrid();
+  renderPicker();
 }
 
 function pick(id) {
@@ -457,6 +461,212 @@ function renderSlots() {
       $(k === 'a' ? '#metaA' : '#metaB').textContent = k === 'a' ? '会被替换的那个' : '模型、语音、字幕的来源';
     }
   }
+  renderPicker();
+  if (S.state) renderRightPanel(S.state);
+}
+
+/* ------------------------------------------------------------------ 电脑版选择卡（A 版界面） */
+const PART_SHORT = { model: '模型', vs: '对战立绘', evolve: '进化演出', evo_point: '进化点插图', battle_ui: '战斗界面',
+  portrait: '头像与卡组', voice: '语音', sfx: '音效', other: '其他', subtitle: '字幕与名字', home: '主页插画' };
+function renderPicker() {
+  if (!$('#pickCard')) return;
+  for (const k of ['a', 'b']) {
+    const K = k.toUpperCase();
+    const id = S[k];
+    const s = id && S.byId.get(id);
+    const slot = $('#pslot' + K);
+    slot.classList.toggle('is-active', S.active === k);
+    slot.classList.toggle('filled', !!s);
+    slot.style.setProperty('--cc', s ? (CLS_COLOR[s.cls] || 'var(--c0)') : 'transparent');
+    const img = $('#pav' + K);
+    if (s) {
+      if (img.dataset.id !== id) { img.dataset.id = id; img.hidden = false; img.onerror = () => { img.hidden = true; }; img.src = `/img/icon/${id}`; }
+    } else { img.hidden = true; img.removeAttribute('src'); delete img.dataset.id; }
+    $('#ptag' + K).textContent = (k === 'a' ? '① 我装备的' : '② 换成') + (S.active === k ? ' · 点下面的皮肤' : '');
+    $('#pname' + K).textContent = s ? s.name : (k === 'a' ? '点下面的皮肤' : '未选择');
+    $('#pmeta' + K).textContent = s
+      ? [s.clsName, s.deluxe ? '豪华版' : '', s.hasVoice ? '有语音' : '', '#' + s.id].filter(Boolean).join(' · ')
+      : (k === 'a' ? '游戏里正在用的那个' : '模型、语音、字幕的来源');
+  }
+  const p = S.preview && S.previewKey === `${S.a}>${S.b}` ? S.preview : null;
+  const chips = $('#ppChips'), add = $('#pAdd'), note = $('#ppNote');
+  if (!p) {
+    const loading = S.a && S.b;
+    $('#ppLbl').textContent = '③ 替换部位';
+    chips.innerHTML = `<span class="pp-hint">${loading ? '<span class="spinner sm"></span>正在分析会替换哪些资源…' : '选好两边的皮肤后，这里列出会替换哪些部位'}</span>`;
+    $('#ppAll').hidden = true;
+    note.hidden = true;
+    add.disabled = true;
+    $('#pAddText').textContent = '加入方案';
+    return;
+  }
+  const on = p.categories.filter((c) => !S.off.has(c.key));
+  $('#ppLbl').textContent = `③ 替换部位 ${on.length}/${p.categories.length}`;
+  chips.innerHTML = p.categories.map((c) => {
+    const off = S.off.has(c.key);
+    return `<button type="button" class="pp-chip${off ? '' : ' on'}" data-key="${c.key}" aria-pressed="${!off}" title="${esc(c.label)}：${c.count} 项${c.missing ? `（另有 ${c.missing} 项无对应位置）` : ''}\n${off ? '点一下：替换这部分' : '点一下：不替换这部分'}">`
+      + `${off ? '' : '<svg class="ico"><use href="#i-check"/></svg>'}${esc(PART_SHORT[c.key] || c.label)}</button>`;
+  }).join('');
+  const allOn = on.length === p.categories.length;
+  $('#ppAll').hidden = !p.categories.length;
+  $('#ppAll').textContent = allOn ? '全不选' : '全选';
+  $('#ppAll').dataset.all = allOn ? '0' : '1';
+  const pn = S.previewNotes || { notes: [], hi: 0 };
+  note.hidden = !pn.notes.length;
+  note.innerHTML = pn.notes.map((t, i) => `<div${i < pn.hi ? ' class="hi"' : ''}>${esc(t)}</div>`).join('');
+  const exists = planEntry(p.target);
+  const parts = selectedParts(p);
+  const same = !!(exists && exists.source === p.source && sameParts(exists.parts, parts));
+  const none = p.categories.length > 0 && !on.length;
+  add.disabled = same || none;
+  $('#pAddText').textContent = none ? '至少选一个部位' : same ? '已在方案中' : exists ? '更新这一组' : '加入方案';
+  add.querySelector('use').setAttribute('href', same ? '#i-check' : exists ? '#i-swap' : '#i-plus');
+}
+
+/* ------------------------------------------------------------------ 电脑版右栏：替换方案（A 版界面） */
+function rpStatus(ok, st) {
+  if (!ok) return '<em class="rs wait">未应用</em>';
+  if (st.health && st.health.need) return '<em class="rs redo">需重新替换</em>';
+  return '<em class="rs ok">已生效</em>';
+}
+function rpFeatures(st) {
+  const n = (x) => (Array.isArray(x) ? x.length : Object.keys(x || {}).length);
+  const dot = (id) => { const d = $(id); return !!d && !d.hidden; };
+  const card = [], other = [];
+  const push = (arr, tab, icon, title, cnt, dotId) => {
+    const wait = dot(dotId);
+    if (!cnt && !wait) return;
+    arr.push({ tab, icon, title: cnt ? title : title.replace(/\s*\d+.*$/, '') + ' · 已全部取消', ok: !wait, cnt });
+  };
+  const sl = st.sleeves || [];
+  push(card, 'art', 'i-cardplus', `卡面异画 ${n(st.cardArt)} 张${n(st.foilScenes) ? ` · 普卡闪卡（${foilFmt(st.foilScenes)}）` : ''}`, n(st.cardArt) + n(st.foilScenes), '#dotArt');
+  push(card, 'face', 'i-swap', `卡面互换 ${n(st.cardFaces)} 张`, n(st.cardFaces), '#dotFace');
+  push(card, 'customcard', 'i-image', `自定义卡面 ${n(st.customCards)} 张`, n(st.customCards), '#dotCustomCard');
+  push(card, 'style', 'i-frame', `卡牌风格 ${n(st.cardStyle)} 张`, n(st.cardStyle), '#dotStyle');
+  push(card, 'name', 'i-pen', `卡牌改名 ${n(st.names)} 张`, n(st.names), '#dotName');
+  push(card, 'sleeve', 'i-layers', sl.length === 1 ? `卡背 ${sleeveName(sl[0].target)} → ${sleeveName(sl[0].source)}` : `卡背 ${sl.length} 个`, sl.length, '#dotSleeve');
+  push(other, 'home', 'i-home', `主页插画 ${n(st.homeSwaps)} 张`, n(st.homeSwaps), '#dotHome');
+  push(other, 'mods', 'i-puzzle', `第三方 Mod ${n(st.modPlan)} 组`, n(st.modPlan), '#dotMods');
+  const av = st.avatar || [], avd = st.avatarApplied || [];
+  const avWait = JSON.stringify(av) !== JSON.stringify(avd);
+  if (av.length || avWait) other.push({ tab: 'avatar', icon: 'i-user', title: av.length ? `乐园小人 ${av.length} 个` : '乐园小人 · 已全部取消', ok: !avWait, cnt: av.length });
+  return { card, other };
+}
+function renderRightPanel(st) {
+  const body = $('#rpBody');
+  if (!body || !st) return;
+  const tab = S.tab || 'skin';
+  const sig = (x) => `${x.target}>${x.source}>${JSON.stringify(x.parts || null)}`;
+  const applied = new Set(st.applied.map(sig));
+  const cpl = classicPlan(st), cap = classicApplied(st);
+  const evoOk = !!(st.classic && st.classic.evoSupported !== false);
+  const cSig = (p) => `${p.target}>${p.source}>${p.frame !== false}>${evoOk ? p.evo1 === true : ''}`;
+  const cApplied = new Set(cap.map(cSig));
+  const { card, other } = rpFeatures(st);
+  // 二代换皮每一组也能选「一代进化动画」（进化卡牌放左上角）：开关状态和已替换进游戏的名单不一致时算未应用
+  const evOn = new Set(st.swapEvo1 || []), evDone = new Set(st.evoApplied || []);
+  const skinOk = (x) => applied.has(sig(x)) && (!evoOk || evOn.has(x.target) === evDone.has(x.target));
+  let wait = 0;
+  const sec = (title, n, inner) => `<div class="rp-sec"><div class="rp-sec-h"><span>${title}</span><b>${n}</b></div>${inner}</div>`;
+  const line = (f) => {
+    if (!f.ok) wait++;
+    return `<button type="button" class="rp-line" data-go="${f.tab}"><svg class="ico"><use href="#${f.icon}"/></svg><span class="rp-line-t">${esc(f.title)}</span>${rpStatus(f.ok, st)}<svg class="ico rp-go"><use href="#i-arrow"/></svg></button>`;
+  };
+  const out = [];
+  // 主战者换皮：在换皮页完整列出，其它页收成一行
+  const skinRows = st.plan.map((x) => {
+    const A = S.byId.get(x.target), B = S.byId.get(x.source);
+    const ok = skinOk(x);
+    if (!ok) wait++;
+    const ps = partsSummary(x.parts) || '全部部位';
+    const evBit = evoOk ? ` · <label class="mini-switch" title="打开：用一代的进化动画，随从进化时放大的卡牌放到左上角（不挡主战者的脸）；关掉：用二代的进化动画，卡牌照原样放在中间。改完点「一键替换」生效"><input type="checkbox" data-ev-s="${x.target}"${evOn.has(x.target) ? ' checked' : ''}><span class="switch-track"><span class="switch-thumb"></span></span>一代进化动画</label>` : '';
+    const cur = tab === 'skin' && S.a === x.target && S.b === x.source;
+    return `<div class="rp-item${cur ? ' cur' : ''}" data-skin="${x.target}" data-s="${x.source}" tabindex="0" title="点一下：在上面打开这一组">
+      <span class="rp-avs"><img src="/img/icon/${x.target}" alt="" onerror="this.style.visibility='hidden'"><img src="/img/icon/${x.source}" alt="" onerror="this.style.visibility='hidden'"></span>
+      <span class="rp-txt"><b>${esc(A ? A.name : x.target)} → ${esc(B ? B.name : x.source)}</b><small><span title="${esc(ps)}">${esc(ps)}</span>${evBit} · ${rpStatus(ok, st)}</small></span>
+      <button type="button" class="rp-x" data-del-skin="${x.target}" title="从方案中移除" aria-label="移除"><svg class="ico"><use href="#i-close"/></svg></button></div>`;
+  });
+  const removed = st.applied.filter((x) => !st.plan.some((p) => p.target === x.target && p.source === x.source));
+  if (!st.plan.length && removed.length) { wait++; skinRows.push(`<div class="rp-note">方案已清空，游戏里仍有 ${removed.length} 组换皮生效中，点「一键替换」撤销。</div>`); }
+  const skinLine = (st.plan.length || removed.length)
+    ? { tab: 'skin', icon: 'i-crown', title: st.plan.length ? `主战者换皮 ${st.plan.length} 组` : '主战者换皮 · 已全部取消', ok: st.plan.every(skinOk) && !removed.length } : null;
+  if (tab === 'skin' && skinRows.length) out.push(sec('主战者换皮', st.plan.length, skinRows.join('')));
+  // 一代主战者
+  if (cpl.length || cap.length) {
+    const fr = S.classicFrame || new Set();
+    const rows = cpl.map((p, i) => {
+      const ok = cApplied.has(cSig(p));
+      if (!ok) wait++;
+      const frame = p.frame !== false;
+      const frBit = tab === 'classic' && fr.has(p.target)
+        ? `<label class="mini-switch" title="带一代边框（战斗边框、进化点框）。改完点「一键替换」生效"><input type="checkbox" data-fr-c="${i}"${frame ? ' checked' : ''}><span class="switch-track"><span class="switch-thumb"></span></span>带边框</label>`
+        : `<span>${fr.has(p.target) ? (frame ? '带边框' : '不带边框') : '只换人物'}</span>`;
+      const evo1 = p.evo1 === true;
+      const evBit = !evoOk ? '' : tab === 'classic'
+        ? ` · <label class="mini-switch" title="打开：用一代的进化动画，随从进化时放大的卡牌放到左上角（不挡主战者的脸）；关掉：用二代的进化动画，卡牌照原样放在中间。改完点「一键替换」生效"><input type="checkbox" data-ev-c="${i}"${evo1 ? ' checked' : ''}><span class="switch-track"><span class="switch-thumb"></span></span>一代进化动画</label>`
+        : ` · <span>${evo1 ? '一代进化动画' : '二代进化动画'}</span>`;
+      return `<div class="rp-item" data-classic="${i}">
+        <span class="rp-avs"><img src="/img/icon/${p.target}" alt="" onerror="this.style.visibility='hidden'"><img class="c1" src="/classic/head/${p.source}.webp" alt="" onerror="this.style.visibility='hidden'"></span>
+        <span class="rp-txt"><b>${esc(wbName(p.target))} → 一代 ${esc(classicName(p.source))}</b><small>${frBit}${evBit} · ${rpStatus(ok, st)}</small></span>
+        <button type="button" class="rp-x" data-del-c="${i}" title="从方案中移除" aria-label="移除"><svg class="ico"><use href="#i-close"/></svg></button></div>`;
+    });
+    if (!cpl.length) { wait++; rows.push('<div class="rp-note">一代主战者已全部取消，点「一键替换」恢复原样。</div>'); }
+    out.push(sec('一代主战者', cpl.length, rows.join('')));
+    if (cpl.some((p) => !(S.classicById || {})[p.source]) && !S.classicLoading && st.classic && st.classic.pack) loadClassicMeta();
+  }
+  if (card.length) out.push(sec('卡牌', card.reduce((a, f) => a + (f.cnt || 0), 0), card.map(line).join('')));
+  const oth = (tab !== 'skin' && skinLine ? [skinLine] : []).concat(other);
+  if (oth.length) out.push(sec('其他', oth.length, oth.map(line).join('')));
+  if (!out.length) out.push('<div class="rp-empty"><svg class="ico"><use href="#i-list"/></svg><b>还没有替换方案</b><span>在左边选好「我装备的」和「换成」，点「加入方案」。卡牌、主页插画等在左侧菜单里设置。</span></div>');
+  const html = out.join('');
+  if (html !== S.rpHtml) { S.rpHtml = html; body.innerHTML = html; }
+  const badge = $('#rpBadge');
+  const any = st.plan.length || cpl.length || card.length || other.length || removed.length || cap.length;
+  const redo = !!(st.health && st.health.need && !st.dirty);
+  badge.hidden = !any;
+  badge.className = 'rp-badge' + (wait ? ' wait' : redo ? ' redo' : ' ok');
+  badge.innerHTML = `<i></i>${wait ? `${wait} 项未应用` : redo ? '需要重新替换' : '全部已生效'}`;
+}
+async function setSwapEvo(target, on) {
+  try { onState(await api('/api/swap_evo', { target, on })); } catch (e) { fail(e); }
+}
+async function loadClassicMeta() {
+  S.classicLoading = true;
+  try {
+    const d = await api('/api/classic');
+    S.classic = d.leaders;
+    S.classicById = Object.fromEntries(d.leaders.map((L) => [L.id, L]));
+    S.classicTargets = new Set(d.targets);
+    S.classicSpecial = new Set(d.special || []);
+    S.classicFrame = new Set(d.frameTargets || []);
+    S.rpHtml = '';
+    if (S.state) renderRightPanel(S.state);
+  } catch (e) { /* 右栏只是显示名字，取不到就显示编号 */ } finally { S.classicLoading = false; }
+}
+async function rpClassicEdit(fn) {
+  const pairs = classicPlan(S.state).map((p) => ({ target: p.target, source: p.source, frame: p.frame !== false, evo1: p.evo1 === true }));
+  fn(pairs);
+  S.classicSel = pairs;
+  if (S.tab === 'classic' && S.classicPick && $('#classicGrid')) renderClassic();
+  try { onState(await api('/api/classic/plan', { pairs })); } catch (e) { fail(e); }
+}
+
+/* 左侧菜单的数量角标：有方案就显示数量，有没应用的改动时变成主题色 */
+function renderSideCounts(st) {
+  const n = (x) => (Array.isArray(x) ? x.length : Object.keys(x || {}).length);
+  const cnt = { skin: st.plan.length, classic: classicPlan(st).length, avatar: n(st.avatar), art: n(st.cardArt), face: n(st.cardFaces),
+    customcard: n(st.customCards), style: n(st.cardStyle), name: n(st.names), sleeve: n(st.sleeves), home: n(st.homeSwaps), mods: n(st.modPlan) };
+  const sig = (x) => `${x.target}>${x.source}>${JSON.stringify(x.parts || null)}`;
+  const skinWait = !!st.dirty && JSON.stringify(st.plan.map(sig).sort()) !== JSON.stringify(st.applied.map(sig).sort());
+  const dotOf = { classic: '#dotClassic', art: '#dotArt', face: '#dotFace', customcard: '#dotCustomCard', style: '#dotStyle', name: '#dotName', sleeve: '#dotSleeve', home: '#dotHome', mods: '#dotMods' };
+  $$('#tabs .tab-n').forEach((b) => {
+    const k = b.dataset.n, v = cnt[k] || 0;
+    const d = dotOf[k] && $(dotOf[k]);
+    const w = k === 'skin' ? skinWait : k === 'avatar' ? JSON.stringify(st.avatar || []) !== JSON.stringify(st.avatarApplied || []) : !!(d && !d.hidden);
+    b.hidden = !v;
+    b.textContent = v > 99 ? '99+' : String(v);
+    b.classList.toggle('wait', w);
+  });
 }
 
 /* ------------------------------------------------------------------ 预览 */
@@ -467,6 +677,7 @@ async function loadPreview() {
     $('#previewLoading').hidden = true;
     S.preview = null;
     S.previewKey = '';
+    renderPicker();
     return;
   }
   const key = `${a}>${b}`;
@@ -475,6 +686,8 @@ async function loadPreview() {
   const seq = ++S.previewSeq;
   $('#preview').hidden = true;
   $('#previewLoading').hidden = false;
+  S.preview = null;
+  renderPicker();
   try {
     const p = await api(`/api/preview?target=${encodeURIComponent(a)}&source=${encodeURIComponent(b)}`);
     if (seq !== S.previewSeq) return;
@@ -483,7 +696,7 @@ async function loadPreview() {
     S.off = initialOff(p);
     renderPreview();
   } catch (e) {
-    if (seq === S.previewSeq) { $('#previewLoading').hidden = true; S.previewKey = ''; fail(e); }
+    if (seq === S.previewSeq) { $('#previewLoading').hidden = true; S.previewKey = ''; renderPicker(); fail(e); }
   }
 }
 
@@ -591,6 +804,7 @@ function renderPreview() {
   notes.push('模型或图片比原文件大时，会自动适当降低纹理分辨率以放进原文件。');
   keep.hidden = !notes.length;
   keep.innerHTML = notes.map((t, i) => `<div${i < hi ? ' style="color:var(--gold-hi)"' : ''}>${esc(t)}</div>`).join('');
+  S.previewNotes = { notes: notes.slice(0, -1), hi };      // 电脑版选择卡下面只显示要紧的几条（去掉最后那条通用说明）
 
   const exists = planEntry(p.target);
   const parts = selectedParts(p);
@@ -602,6 +816,7 @@ function renderPreview() {
       : exists ? '<svg class="ico"><use href="#i-swap"/></svg>更新方案中的这一组'
         : '<svg class="ico"><use href="#i-plus"/></svg>加入替换方案';
   btn.disabled = same || none;
+  renderPicker();
 }
 
 function renderCatDetail() {
@@ -663,10 +878,13 @@ function renderPlan() {
   const applied = new Set(st.applied.map(sig));
   $('#planEmpty').hidden = st.plan.length > 0;
   $('#dirtyTag').hidden = !st.dirty;
+  const evoOk = !!(st.classic && st.classic.evoSupported !== false);
+  const evOn = new Set(st.swapEvo1 || []), evDone = new Set(st.evoApplied || []);
   list.innerHTML = st.plan.map((x) => {
     const A = S.byId.get(x.target), B = S.byId.get(x.source);
-    const ok = applied.has(sig(x));
+    const ok = applied.has(sig(x)) && (!evoOk || evOn.has(x.target) === evDone.has(x.target));
     const ps = partsSummary(x.parts);
+    const evBit = evoOk ? `<div class="plan-evo"><label class="mini-switch" title="打开：用一代的进化动画，随从进化时放大的卡牌放到左上角（不挡主战者的脸）；关掉：用二代的进化动画，卡牌照原样放在中间。改完点「一键替换」生效"><input type="checkbox" data-ev-s="${x.target}"${evOn.has(x.target) ? ' checked' : ''}><span class="switch-track"><span class="switch-thumb"></span></span>一代进化动画</label></div>` : '';
     return `<div class="plan-row" data-t="${x.target}" data-s="${x.source}" tabindex="0" title="点击在右边查看这一组">
       <img class="av a" src="/img/icon/${x.target}" alt="" onerror="this.style.visibility='hidden'">
       <span class="nm">${esc(A ? A.name : x.target)}<small>#${x.target}</small></span>
@@ -674,7 +892,7 @@ function renderPlan() {
       <img class="av b" src="/img/icon/${x.source}" alt="" onerror="this.style.visibility='hidden'">
       <span class="nm">${esc(B ? B.name : x.source)}<small>#${x.source}${ps ? ` · <span class="parts" title="${esc(ps)}">${esc(ps)}</span>` : ''}</small></span>
       ${ok ? '<span class="pill pill-ok"><svg class="ico"><use href="#i-check"/></svg>已生效</span>' : '<span class="pill pill-wait">待应用</span>'}
-      <button class="rm" type="button" title="从方案中移除" aria-label="移除"><svg class="ico"><use href="#i-close"/></svg></button>
+      <button class="rm" type="button" title="从方案中移除" aria-label="移除"><svg class="ico"><use href="#i-close"/></svg></button>${evBit}
     </div>`;
   }).join('');
   // 还有已生效但已从方案移除的
@@ -690,7 +908,7 @@ const FOIL_SC_NAMES = { battle: '战斗中', deck: '牌组', collection: '收藏
 function foilFmt(sc) { return (sc || []).map((k) => FOIL_SC_NAMES[k] || k).join('/'); }
 
 /* 右边折叠成一项的「替换方案」：一行概要，点开在左边看详情 */
-function renderPlanSummary(st) {
+function planSumParts(st) {
   const n = (x) => (Array.isArray(x) ? x.length : Object.keys(x || {}).length);
   const parts = [];
   if (st.plan.length) parts.push(`换皮 ${st.plan.length} 组`);
@@ -703,7 +921,11 @@ function renderPlanSummary(st) {
   if (n(st.sleeves)) parts.push(`卡背 ${n(st.sleeves)} 个`);
   if (n(st.modPlan)) parts.push(`第三方 Mod ${n(st.modPlan)} 组`);
   if (n(st.names)) parts.push(`改名 ${n(st.names)} 张`);
-  if (!$('#classicBar').hidden && classicPlan(st).length) parts.push(`一代 ${classicPlan(st).length} 组`);
+  if (classicPlan(st).length) parts.push(`一代 ${classicPlan(st).length} 组`);
+  return parts;
+}
+function renderPlanSummary(st) {
+  const parts = planSumParts(st);
   $('#planSumText').textContent = parts.length ? parts.join(' · ') : '还没有替换方案';
   $('#planSumDirty').hidden = !st.dirty;
   $('#planCount').textContent = st.plan.length ? `${st.plan.length} 组` : '';
@@ -790,16 +1012,76 @@ function scrollToEl(el) {
   }, 30);
 }
 
+/* 替换进度（B2）：居中弹窗，分步骤显示；可以「在后台继续」，右下角留一个小进度条，点一下再打开 */
+const APPLY_STEPS = [['读取游戏文件', '找到要替换的游戏资源'], ['生成替换内容', ''], ['备份并写入游戏文件', '先备份原文件，再写入'], ['校验并完成', '']];
+function applyStep(task) {
+  const t = task.text || '';
+  if (t === '完成') return 3;
+  if (t.startsWith('写入游戏文件')) return 2;
+  if (!task.total || !task.done || t.startsWith('准备') || t.startsWith('读取')) return 0;
+  return 1;
+}
+function taskMini() {
+  let m = $('#taskMini');
+  if (!m) {
+    m = document.createElement('button');
+    m.type = 'button';
+    m.id = 'taskMini';
+    m.className = 'task-mini';
+    m.title = '点一下：打开进度';
+    m.innerHTML = '<span class="spinner sm"></span><span class="tm-t"></span><span class="tm-bar"><i></i></span>';
+    m.addEventListener('click', () => { S.taskBg = false; renderTask(S.state && S.state.task); });
+    document.body.appendChild(m);
+  }
+  return m;
+}
 function renderTask(task) {
   const el = $('#task');
-  if (!task) { el.hidden = true; return; }
-  el.hidden = false;
+  if (!task) {
+    el.hidden = true;
+    S.taskBg = false;
+    S.taskKey = '';
+    const m = $('#taskMini'); if (m) m.hidden = true;
+    return;
+  }
+  const key = task.kind + '|' + (task.started || task.label);
+  if (key !== S.taskKey) { S.taskKey = key; S.taskBg = false; }      // 新的一次任务：重新弹出
   const pct = task.total ? Math.min(100, Math.round((task.done / task.total) * 100)) : 0;
+  const m = taskMini();
+  m.hidden = !S.taskBg;
+  m.querySelector('.tm-t').textContent = `正在${task.label} ${pct}%`;
+  m.querySelector('.tm-bar i').style.width = pct + '%';
+  el.hidden = !!S.taskBg;
   $('#ringFg').style.strokeDashoffset = String(RING * (1 - pct / 100));
-  $('#ringFg').style.stroke = task.kind === 'revert' ? 'var(--violet)' : 'var(--gold)';
+  $('#ringFg').style.stroke = task.kind === 'revert' ? 'var(--danger, #ef5a5a)' : 'var(--violet)';
   $('#taskPct').textContent = `${pct}%`;
-  $('#taskLabel').textContent = `正在${task.label}…`;
+  $('#taskLabel').textContent = `正在${task.label}`;
+  const isApply = task.kind === 'apply';
+  $('#taskSub').textContent = isApply ? '替换期间请不要启动游戏。完成后这里会提示你。'
+    : task.kind === 'revert' ? '还原期间请不要启动游戏。完成后这里会提示你。' : '请稍候，完成后这里会提示你。';
+  const steps = $('#taskSteps');
+  steps.hidden = !isApply;
+  $('#taskText').hidden = isApply || !task.text;
   $('#taskText').textContent = task.text ? base(task.text) : '';
+  if (!isApply) return;
+  const cur = applyStep(task);
+  const sum = S.state ? planSumParts(S.state) : [];
+  const sub = (i) => {
+    if (i !== cur) return APPLY_STEPS[i][1] && i > cur ? APPLY_STEPS[i][1] : '';
+    if (i === 1) {
+      const t = task.text ? base(task.text) : '';
+      return `共 ${task.total ? Math.max(0, task.total - 1) : '—'} 项${sum.length ? '：' + sum.join(' · ') : ''}${t ? `\n当前：${t}` : ''}`;
+    }
+    return APPLY_STEPS[i][1] || (task.text ? base(task.text) : '');
+  };
+  const stepPct = cur === 1 && task.total > 1 ? Math.min(100, Math.round((task.done / (task.total - 1)) * 100)) : 0;
+  steps.innerHTML = APPLY_STEPS.map(([t], i) => {
+    const st = i < cur ? 'done' : i === cur ? 'cur' : '';
+    const s2 = sub(i);
+    return `<li class="ts ${st}"><span class="ts-i">${i < cur ? '<svg class="ico"><use href="#i-check"/></svg>' : i === cur ? '<span class="spinner sm"></span>' : i + 1}</span>`
+      + `<span class="ts-t"><b>${t}</b>${s2 ? `<small>${esc(s2)}</small>` : ''}${i === cur && i === 1 ? `<span class="ts-bar"><i style="width:${stepPct}%"></i></span>` : ''}</span>`
+      + `<span class="ts-s">${i < cur ? '完成' : i === cur ? '进行中' : ''}</span></li>`;
+  }).join('');
 }
 
 /* ------------------------------------------------------------------ 120 帧 */
@@ -1212,32 +1494,49 @@ function setTab(t) {
     else if (t === 'classic') openClassic();
   }
   if (t !== 'plan') { try { localStorage.setItem('svwb.tab', t); } catch (e) { /* 忽略 */ } }
+  if (S.state) renderRightPanel(S.state);
 }
 
 /* ------------------------------------------------------------------ 外观：主题、主题色 */
+// 2026-12-05 界面改成 A 版（暗金工坊）：默认主题色从紫色换成暗金色，紫色留作可选
 const ACCENTS = [
-  ['#8f7dff', '紫（默认）'], ['#5b8cff', '蓝'], ['#2fb3c8', '青'], ['#3dbb78', '绿'],
+  ['#e9b949', '暗金（默认）'], ['#8e7dff', '紫'], ['#5b8cff', '蓝'], ['#2fb3c8', '青'], ['#3dbb78', '绿'],
   ['#e86aa8', '粉'], ['#ef5a5a', '红'], ['#f08c3a', '橙'], ['#9aa0b4', '灰'],
 ];
-const DEFAULT_ACCENT = '#8f7dff';
+const DEFAULT_ACCENT = '#e9b949';
+// 旧版默认色 #8f7dff 会随设置一起存进配置（没主动选过也有）：当作「没选过」，显示新的默认暗金；
+// 想要紫色的在设置里点「紫」，存的是 #8e7dff（肉眼看不出区别），不受影响
+const OLD_DEFAULT_ACCENT = '#8f7dff';
+function lumi(h) { const [r, g, b] = hexRgb(h); return (0.299 * r + 0.587 * g + 0.114 * b) / 255; }
 function hexRgb(h) { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; }
 function mixHex(h, to, k) {
   const a = hexRgb(h), b = hexRgb(to);
   return '#' + a.map((v, i) => Math.round(v + (b[i] - v) * k).toString(16).padStart(2, '0')).join('');
 }
+// 有背景图片时，界面三块各自的透明度（0 = 不透明，最大 90）：左侧菜单和顶栏 / 选择卡 / 右栏替换方案；没设置过的按 GLASS_DEFAULT
+const GLASS_PARTS = ['side', 'pick', 'rp'];
+const GLASS_DEFAULT = 40;
+function glassVals(ui) {
+  const g = (ui && ui.glassA) || {};
+  const out = {};
+  for (const k of GLASS_PARTS) out[k] = Number.isFinite(+g[k]) ? Math.max(0, Math.min(90, Math.round(+g[k]))) : GLASS_DEFAULT;
+  return out;
+}
 function applyUI(ui) {
   const theme = ui.theme === 'light' ? 'light' : 'dark';
-  const acc = /^#[0-9a-f]{6}$/i.test(ui.accent || '') ? ui.accent.toLowerCase() : DEFAULT_ACCENT;
+  let acc = /^#[0-9a-f]{6}$/i.test(ui.accent || '') ? ui.accent.toLowerCase() : DEFAULT_ACCENT;
+  if (acc === OLD_DEFAULT_ACCENT) acc = DEFAULT_ACCENT;
   const root = document.documentElement;
   root.dataset.theme = theme;
   const st = root.style;
-  ['--violet', '--violet-hi', '--violet-lo', '--acc-rgb', '--acc-text'].forEach((k) => st.removeProperty(k));
+  ['--violet', '--violet-hi', '--violet-lo', '--acc-rgb', '--acc-text', '--on-acc'].forEach((k) => st.removeProperty(k));
   if (acc !== DEFAULT_ACCENT) {
     st.setProperty('--violet', acc);
     st.setProperty('--violet-hi', mixHex(acc, '#ffffff', 0.45));
     st.setProperty('--violet-lo', mixHex(acc, '#000000', 0.22));
     st.setProperty('--acc-rgb', hexRgb(acc).join(', '));
-    if (theme === 'light') st.setProperty('--acc-text', mixHex(acc, '#000000', 0.32));
+    st.setProperty('--acc-text', theme === 'light' ? mixHex(acc, '#000000', 0.32) : mixHex(acc, '#ffffff', 0.35));
+    st.setProperty('--on-acc', lumi(acc) > 0.6 ? '#2a1a00' : '#ffffff');      // 主题色当底色时上面文字的颜色
   }
   const alpha = Number.isFinite(+ui.bgAlpha) ? Math.max(0, Math.min(95, +ui.bgAlpha)) : 60;
   const layer = $('#bgLayer');
@@ -1251,7 +1550,12 @@ function applyUI(ui) {
     layer.dataset.url = '';
     layer.style.backgroundImage = '';
   }
-  S.ui = { theme, accent: acc, bg: ui.bg || 0, bgAlpha: alpha };
+  const glassA = glassVals(ui);
+  for (const k of GLASS_PARTS) {
+    root.classList.toggle(`glass-${k}`, !!ui.bg && glassA[k] > 0);
+    st.setProperty(`--ga-${k}`, String(1 - glassA[k] / 100));
+  }
+  S.ui = { theme, accent: acc, bg: ui.bg || 0, bgAlpha: alpha, glassA };
   try { localStorage.setItem('svwb.ui', JSON.stringify(S.ui)); } catch (e) { /* 忽略 */ }
   if (!$('#pane-settings').hidden) renderSwatches();
 }
@@ -1280,6 +1584,13 @@ function renderSwatches() {
   $('#bgAlphaRow').classList.toggle('is-off', !hasBg);
   if (document.activeElement !== $('#bgAlpha')) $('#bgAlpha').value = ui.bgAlpha;
   $('#bgAlphaVal').textContent = `${ui.bgAlpha}%`;
+  const ga = glassVals(ui);
+  document.querySelectorAll('input[data-glass]').forEach((x) => {
+    const k = x.dataset.glass;
+    x.closest('.set-row').classList.toggle('is-off', !hasBg);
+    if (document.activeElement !== x) x.value = ga[k];
+    x.parentElement.querySelector('span').textContent = `${ga[k]}%`;
+  });
 }
 async function saveUI(patch) {
   const ui = Object.assign({}, S.ui || {}, patch);
@@ -1619,10 +1930,18 @@ async function openClassic() {
     ? `已导入数据包：${pk.count} 个一代主战者（${Math.round(pk.size / 1048576)} MB，${pk.texts ? '带台词字幕' : '没有台词字幕'}）`
     : '还没有导入一代主战者数据包（.svpack 文件）';
   $('#classicImport').textContent = pk ? '换一个数据包…' : '导入数据包…';
+  // 标题右边的数据包标签：高清 v2 / 高清 / 普通
+  $('#classicPackChip').hidden = !pk;
+  $('#classicPack').hidden = !!pk;      // 已导入时标题右边的标签就够了，鼠标放上去看详情
+  if (pk) {
+    const up = pk.upscaled || '';
+    $('#classicPackName').textContent = !up ? '数据包 · 普通' : /v2/i.test(up) ? '数据包 · 高清 v2' : '数据包 · 高清';
+    $('#classicPackChip').title = `${pk.count} 个一代主战者，${Math.round(pk.size / 1048576)} MB${up ? '\n' + up : ''}`;
+  }
   $('#classicBody').hidden = !pk;
   $('#classicClear').hidden = !pk;
   if (!pk) return;
-  S.classicSel = classicPlan(st).map((p) => ({ target: p.target, source: p.source, frame: p.frame !== false }));
+  S.classicSel = classicPlan(st).map((p) => ({ target: p.target, source: p.source, frame: p.frame !== false, evo1: p.evo1 === true }));
   S.classicPick = S.classicPick || { a: '', b: '', slot: 'a' };
   try {
     const d = await api('/api/classic');
@@ -1644,6 +1963,18 @@ function renderClassic() {
   slotA.classList.toggle('active', pk.slot === 'a');
   slotA.classList.toggle('filled', !!pk.a);
   slotA.querySelector('b').textContent = pk.a ? wbName(pk.a) : '点下面的皮肤';
+  slotA.querySelector('small').textContent = '① 我装备的' + (pk.slot === 'a' ? ' · 点下面的皮肤' : '');
+  slotB.querySelector('small').textContent = '② 换成（一代）' + (pk.slot === 'b' ? ' · 点下面的主战者' : '');
+  const setAv = (slot, url) => {
+    const img = slot.querySelector('.cav');
+    if (!url) { img.hidden = true; img.removeAttribute('src'); return; }
+    if (img.getAttribute('src') !== url) { img.hidden = false; img.onerror = () => { img.hidden = true; }; img.src = url; }
+  };
+  setAv(slotA, pk.a ? `/img/icon/${pk.a}` : '');
+  setAv(slotB, pk.b ? `/classic/head/${pk.b}.webp` : '');
+  const sa = pk.a && S.byId.get(String(pk.a)), La = pk.b && (S.classicById || {})[pk.b];
+  slotA.querySelector('.cmeta').textContent = sa ? [sa.clsName, (S.classicFrame || new Set()).has(pk.a) ? '可带边框' : ''].filter(Boolean).join(' · ') : '游戏里正在用的那个';
+  slotB.querySelector('.cmeta').textContent = La ? [La.clsName, `语音 ${La.voices} 句`].join(' · ') : '怀旧服的主战者';
   slotB.classList.toggle('active', pk.slot === 'b');
   slotB.classList.toggle('filled', !!pk.b);
   slotB.querySelector('b').textContent = pk.b ? classicName(pk.b) : '点下面的主战者';
@@ -1676,7 +2007,11 @@ function renderClassic() {
   const frTag = (p, i) => fr.has(p.target)
     ? `<button type="button" class="pair-frame${p.frame ? ' on' : ''}" data-fr="${i}" title="点一下切换：带一代边框 / 不带（边框保持二代原样）。改完点「一键替换」生效">${p.frame ? '带边框' : '不带边框'}</button>`
     : '';
-  $('#classicPairs').innerHTML = S.classicSel.map((p, i) => { const [tag, tip] = note(p.target); return `<span class="home-pair"${tip ? ` title="${esc(tip)}"` : ''}>${esc(wbName(p.target))} → ${esc(classicName(p.source))}${esc(tag)}${frTag(p, i)}<button type="button" data-del="${i}" title="移除">×</button></span>`; }).join('');
+  const evoOk = !!(S.state && S.state.classic && S.state.classic.evoSupported !== false);
+  const evTag = (p, i) => evoOk
+    ? `<button type="button" class="pair-frame${p.evo1 === true ? ' on' : ''}" data-ev="${i}" title="点一下切换：一代进化动画（随从进化时放大的卡牌放左上角，不挡脸）/ 二代进化动画（卡牌照原样放中间）。改完点「一键替换」生效">${p.evo1 === true ? '一代进化动画' : '二代进化动画'}</button>`
+    : '';
+  $('#classicPairs').innerHTML = S.classicSel.map((p, i) => { const [tag, tip] = note(p.target); return `<span class="home-pair"${tip ? ` title="${esc(tip)}"` : ''}>${esc(wbName(p.target))} → ${esc(classicName(p.source))}${esc(tag)}${frTag(p, i)}${evTag(p, i)}<button type="button" data-del="${i}" title="移除">×</button></span>`; }).join('');
   const q = $('#classicSearch').value.trim();
   const grid = $('#classicGrid');
   if (pk.slot === 'a') {
@@ -1691,9 +2026,11 @@ function renderClassic() {
     grid.innerHTML = list.length ? list.map((s) => `<button type="button" class="home-tile${pk.a === s.id ? ' is-a' : ''}" data-id="${s.id}" title="${esc(s.name + '：' + tip(s.id))}">
       <img src="/img/thumb/${s.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${used.has(s.id) ? '<i class="face-mark">已选</i>' : mark(s.id)}<span>${esc(s.name)}</span></button>`).join('')
       : '<div class="plan-empty">没有找到皮肤（皮肤的模型要先在游戏里下载）</div>';
-    $('#classicCount').textContent = wantFrame
-      ? `能放一代边框的二代皮肤 ${list.length} 个（已隐藏不能放边框的；不要边框请取消上面的「带边框」）· 已选 ${S.classicSel.length} 组`
-      : `可放一代主战者的二代皮肤 ${list.length} 个（可带边框 ${[...fr].filter((x) => S.classicTargets.has(x)).length} 个）· 已选 ${S.classicSel.length} 组`;
+    $('#classicCount').textContent = wantFrame ? `能带边框的 ${list.length} 个`
+      : `可放的皮肤 ${list.length} 个（能带边框 ${[...fr].filter((x) => S.classicTargets.has(x)).length} 个）`;
+    const hid = wantFrame ? (S.skins || []).filter((s) => S.classicTargets.has(s.id) && !fr.has(s.id)).length : 0;
+    $('#classicNote').hidden = !wantFrame;
+    $('#classicNote').textContent = wantFrame ? `已开启「带边框」：下面只列出能显示边框的二代皮肤，另外 ${hid} 个已隐藏。不要边框请关掉「带边框」。` : '';
   } else {
     const c = $('#classicClass').value;
     const list = (S.classic || []).filter((L) => (!c || String(L.cls) === c) && (!q || L.name.includes(q) || L.nameJp.includes(q) || L.id.includes(q)));
@@ -1703,6 +2040,7 @@ function renderClassic() {
       <img src="/classic/head/${L.id}.webp" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${L.frame === 'own' || L.frame === 'group' ? '<i class="face-mark frame-ok">专属边框</i>' : ''}<span>${esc(L.name)}</span></button>`).join('')
       : '<div class="plan-empty">没有找到这个主战者</div>';
     $('#classicCount').textContent = `一代主战者 ${list.length} / ${(S.classic || []).length} 个`;
+    $('#classicNote').hidden = true;
   }
 }
 
@@ -2044,6 +2382,12 @@ function renderVersion(st) {
   chip.className = 'ver-chip' + (cls ? ' ' + cls : '');
   $('#verText').textContent = text;
   chip.title = title;
+  const sv = $('#sideVer');
+  if (sv) {
+    sv.className = 'side-ver' + (cls ? ' ' + cls : '');
+    sv.title = title;
+    $('#sideVerText').textContent = text.replace('已是最新', '已是最新版本');
+  }
   // 结果提示：发现新版本只提示一次；手动检查完成时提示结果
   if (!u.checking && u.time && u.time !== S.verSeen) {
     const manual = S.verManual;
@@ -2371,9 +2715,80 @@ function bind() {
     renderCatDetail();
   });
   $('#btnAdd').addEventListener('click', addToPlan);
+  // 电脑版选择卡（A 版界面）
+  $('#pslotA').addEventListener('click', () => setActive('a'));
+  $('#pslotB').addEventListener('click', () => setActive('b'));
+  $('#pAdd').addEventListener('click', addToPlan);
+  $('#ppChips').addEventListener('click', (e) => {
+    const c = e.target.closest('.pp-chip');
+    if (!c || !S.preview) return;
+    togglePart(c.dataset.key, S.off.has(c.dataset.key));
+    renderPreview();
+  });
+  $('#ppAll').addEventListener('click', (e) => {
+    if (!S.preview) return;
+    S.off = e.currentTarget.dataset.all === '1' ? new Set() : new Set(S.preview.categories.map((c) => c.key));
+    renderPreview();
+  });
+  // 电脑版右栏：替换方案
+  $('#rpBody').addEventListener('click', (e) => {
+    const ds = e.target.closest('[data-del-skin]');
+    if (ds) {
+      const t = ds.dataset.delSkin;
+      const A = S.byId.get(t);
+      savePlan(S.state.plan.filter((x) => x.target !== t), ['已从方案中移除', `${A ? A.name : t}（点「一键替换」后生效）`]);
+      return;
+    }
+    const dc = e.target.closest('[data-del-c]');
+    if (dc) { const i = Number(dc.dataset.delC); rpClassicEdit((pairs) => pairs.splice(i, 1)); return; }
+    if (e.target.closest('.mini-switch')) return;
+    const go = e.target.closest('[data-go]');
+    if (go) { setTab(go.dataset.go); return; }
+    const row = e.target.closest('[data-skin]');
+    if (row) {
+      if (S.tab !== 'skin') setTab('skin');
+      S.a = row.dataset.skin; S.b = row.dataset.s;
+      setActive('b');
+      renderSlots();
+      loadPreview();
+      return;
+    }
+    if (e.target.closest('[data-classic]') && S.tab !== 'classic') setTab('classic');
+  });
+  $('#rpBody').addEventListener('change', (e) => {
+    const es = e.target.closest('[data-ev-s]');
+    if (es) { setSwapEvo(es.dataset.evS, es.checked); return; }
+    const ev = e.target.closest('[data-ev-c]');
+    if (ev) {
+      const i = Number(ev.dataset.evC), on = ev.checked;
+      rpClassicEdit((pairs) => { if (pairs[i]) pairs[i].evo1 = on; });
+      return;
+    }
+    const f = e.target.closest('[data-fr-c]');
+    if (!f) return;
+    const i = Number(f.dataset.frC), on = f.checked;
+    rpClassicEdit((pairs) => { if (pairs[i]) pairs[i].frame = on; });
+  });
+  $('#rpBody').addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-skin]')) { e.preventDefault(); e.target.click(); }
+  });
+  $('#taskBg').addEventListener('click', () => { S.taskBg = true; renderTask(S.state && S.state.task); });
+  $('#taskLog').addEventListener('click', () => { S.taskBg = true; renderTask(S.state && S.state.task); toggleLog(true); });
+  $('#bannerHealthX').addEventListener('click', () => {
+    const h = S.state && S.state.health;
+    S.healthHidden = h ? h.reason : '';
+    $('#bannerHealth').hidden = true;
+  });
+  $('#btnHelpDesk').addEventListener('click', () => { $('#helpOverlay').hidden = false; });
+  $('#sideVer').addEventListener('click', onVersionClick);
+  $('#classicHelpBtn').addEventListener('click', () => {
+    const el = $('#classicLong');
+    el.hidden = !el.hidden;
+    $('#classicHelpBtn').classList.toggle('on', !el.hidden);
+  });
   $('#planList').addEventListener('click', (e) => {
     const row = e.target.closest('.plan-row');
-    if (!row) return;
+    if (!row || e.target.closest('.mini-switch')) return;
     if (e.target.closest('.rm')) {
       const plan = S.state.plan.filter((x) => x.target !== row.dataset.t);
       const A = S.byId.get(row.dataset.t);
@@ -2384,6 +2799,10 @@ function bind() {
     setActive('b');
     renderSlots();
     loadPreview();
+  });
+  $('#planList').addEventListener('change', (e) => {
+    const es = e.target.closest('[data-ev-s]');
+    if (es) setSwapEvo(es.dataset.evS, es.checked);
   });
   $('#planList').addEventListener('keydown', (e) => {
     if ((e.key === 'Enter' || e.key === ' ') && e.target.classList.contains('plan-row')) { e.preventDefault(); e.target.click(); }
@@ -2419,6 +2838,15 @@ function bind() {
     applyUI(Object.assign({}, S.ui, { bgAlpha: v }));
   });
   $('#bgAlpha').addEventListener('change', (e) => saveUI({ bgAlpha: +e.target.value }));
+  document.querySelectorAll('input[data-glass]').forEach((x) => {
+    const k = x.dataset.glass;
+    const withV = () => Object.assign({}, glassVals(S.ui), { [k]: +x.value });
+    x.addEventListener('input', () => {
+      x.parentElement.querySelector('span').textContent = `${x.value}%`;
+      applyUI(Object.assign({}, S.ui, { glassA: withV() }));
+    });
+    x.addEventListener('change', () => saveUI({ glassA: withV() }));
+  });
   $('#btnPick').addEventListener('click', openPick);
   $('#pickNo').addEventListener('click', closePick);
   $('#pickYes').addEventListener('click', doPick);
@@ -2545,7 +2973,7 @@ function bind() {
   $('#classicAdd').addEventListener('click', () => {
     const { a, b } = S.classicPick;
     if (!a || !b) return;
-    S.classicSel = S.classicSel.filter((p) => p.target !== a).concat([{ target: a, source: b, frame: !!S.classicPick.frame }]);
+    S.classicSel = S.classicSel.filter((p) => p.target !== a).concat([{ target: a, source: b, frame: !!S.classicPick.frame, evo1: false }]);
     S.classicPick = { a: '', b: '', slot: 'a' };
     renderClassic();
     saveClassic();
@@ -2555,6 +2983,12 @@ function bind() {
     if (f) {
       const p = S.classicSel[Number(f.dataset.fr)];
       if (p) { p.frame = !p.frame; renderClassic(); saveClassic(); }
+      return;
+    }
+    const ev = e.target.closest('[data-ev]');
+    if (ev) {
+      const p = S.classicSel[Number(ev.dataset.ev)];
+      if (p) { p.evo1 = p.evo1 !== true; renderClassic(); saveClassic(); }
       return;
     }
     const b = e.target.closest('[data-del]');

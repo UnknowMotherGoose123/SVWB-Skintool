@@ -790,6 +790,9 @@ class SkinSwapper:
         self.classic_frames = True              # 一代主战者要不要连边框一起换（2026-12-04 用户要开关）
         # 每一组单独选：这些目标皮肤上的一代主战者不要边框（2026-12-04 用户：有边框的一代主战者可以选要不要边框）
         self.classic_noframe = set()
+        # 每一组单独选：这些目标皮肤上的一代主战者进化时卡牌照二代原样放中间；其余放左上角（2026-12-05 用户要开关）
+        self.classic_evo1 = set()
+        self.swap_evo1 = set()      # 二代换皮里打开了「一代进化动画」的目标皮肤（按我装备的那个皮肤编号）
         self.last_stats = {}
         self.mirror_dir = MIRROR(self.persist, key) if MIRROR else None
         self.state = self._load_state()
@@ -1729,7 +1732,8 @@ class SkinSwapper:
                 self.log('普卡显示为闪卡：国际服暂不支持，这次没有生效')
                 foil_scenes = ()
             has_master = MASTER_NAME in {n for n, _ in files.values()}
-            if ((card_code or home_voice or gold_code) and has_master) or foil_scenes:
+            evo_ids = self.evo1_ids(swaps, classic_done)
+            if ((card_code or home_voice or gold_code) and has_master) or foil_scenes or evo_ids:
                 # 卡面异画的人物动画按卡 ID 加载：改游戏代码让普通卡按主数据里的映射去找异画的动画；
                 # 主页插画的语音包按插画 ID 加载：同一张映射表，让没有语音的插画去加载来源插画的语音包；
                 # 暗金卡框：战场上只按 StyleId 查表改成带 CardId 校验，阻止未装备风格的普通卡变暗金框；
@@ -1741,6 +1745,7 @@ class SkinSwapper:
                     home=bool(home_voice and has_master),
                     frame_gold=bool(gold_code and has_master),
                     foil_scenes=foil_scenes,
+                    evo_ids=evo_ids,
                 )
                 for p, why in bad:
                     report.append(f'游戏代码：认不出 {p}（{why}），这份没改，卡面效果或主页语音可能不完整')
@@ -1759,6 +1764,8 @@ class SkinSwapper:
                     if foil_scenes:
                         sc_txt = '、'.join(FOIL_SCENE_LABELS.get(s, s) for s in foil_scenes)
                         parts_desc.append(f'普卡显示为官方闪卡（仅生效于：{sc_txt}，不影响抽卡包）')
+                    if evo_ids:
+                        parts_desc.append(f'{len(evo_ids)} 个主战者使用一代进化动画（进化卡牌放左上角）')
                     report.append(f'游戏代码：已修改 {len(code_rec)} 份（{"；".join(parts_desc)}）')
                 if home_voice and has_master:
                     report.append(f'主页插画：{len(home_voice)} 张原本没有语音（{"、".join(home_voice)}），'
@@ -1788,6 +1795,7 @@ class SkinSwapper:
                           {v['name'] for v in written.values()} else [],
                           'hotfix': code_rec,
                           'foil_scenes': foil_scenes if code_rec else [],
+                          'classic_evo1': evo_ids if code_rec else [],
                           'frame_gold': bool(self.frame_gold),
                           'names': {str(k): str(v) for k, v in (self.names or {}).items()},
                           'avatar': [list(x) for x in (self.avatar or [])]
@@ -2375,6 +2383,38 @@ class SkinSwapper:
         pairs = self.classic if pairs is None else pairs
         return sorted({str(x[0]) for x in (pairs or []) if str(x[0]) in self.classic_noframe})
 
+    def classic_evo1_ids(self, pairs=None):
+        """进化时卡牌放左上角（游戏代码补丁 hotfix.evo）的目标皮肤编号：方案里打开了「一代进化动画」的一代主战者（默认关闭）。国际服没有这个补丁。"""
+        if self.is_intl():
+            return []
+        pairs = self.classic if pairs is None else pairs
+        out = set()
+        for x in pairs or []:
+            a = str(x[0])
+            if a in self.classic_evo1 and a.isdigit():
+                out.add(int(a))
+        return sorted(out)
+
+    def evo1_ids(self, swaps=(), pairs=None):
+        """进化卡牌放左上角的全部皮肤编号：一代主战者（classic_evo1_ids）+ 二代换皮里打开了「一代进化动画」的目标皮肤。
+        swaps 是 [(A, B, ...)] 或状态里的记录 [[A, B, ...]]；国际服没有这个补丁。"""
+        out = set(self.classic_evo1_ids(pairs))
+        if not self.is_intl():
+            for s in swaps or []:
+                a, parts = str(s[0]), (s[2] if len(s) > 2 else None)
+                if parts is not None and set(parts) <= {'home', *SLEEVE_PARTS}:
+                    continue                      # 主页插画、卡背也走换皮列表，编号不是主战者
+                if a in self.swap_evo1 and a.isdigit():
+                    out.add(int(a))
+        return sorted(out)
+
+    def applied_evo1(self):
+        """已经替换进游戏的「进化卡牌放左上角」名单；旧版状态没有这项时返回 None。"""
+        st = self.state
+        if 'classic_evo1' not in st:
+            return None
+        return sorted(int(x) for x in st.get('classic_evo1') or [])
+
     def classic_frame_targets(self, rows=None):
         """能挂一代重绘边框的二代皮肤：有专属边框（SkinType 1/2）、边框 ID 就是自己（BaseSkinId 为 0 或等于自己）、
         没有别的皮肤指向这套边框，并且边框、遮罩、进化点框都已下载。换的只是它自己的边框，不会串到别的皮肤。"""
@@ -2520,7 +2560,9 @@ class SkinSwapper:
                                 fitted, img_fail = None, False
                                 mk = mk_override or classic.image_for(na, L, pk)
                                 for sc, bits in ((1, 0), (0.95, 0), (0.9, 0), (0.85, 0), (0.8, 0), (0.7, 0), (0.6, 0), (0.5, 0),
-                                                 (1, 6), (1, 5), (1, 4), (0.7, 4), (0.5, 3)):
+                                                 (1, 6), (1, 5), (1, 4), (0.7, 4), (0.5, 3),
+                                                 # 原文件特别小的（如 1603 的对战记录小头像 16 KB）再往下降
+                                                 (0.4, 3), (0.3, 3), (0.25, 2)):
                                     out = classic.paint_bundle(data_a, mk, bits, sc)
                                     if out is None:
                                         img_fail = True          # 图片没画出来（不是放不下）
@@ -3825,6 +3867,22 @@ class SkinSwapper:
             return True, '工具更新了一代卡背的生成方式（修复动态卡背的黑斑和点卡背时游戏崩溃），需要重新替换一次'
         if self.state.get('classic') and self.applied_noframe() != self.classic_noframe_effective(self.state.get('classic')):
             return True, '一代主战者「带不带边框」的选择有变化'
+        if self.state.get('classic') or self.state.get('applied'):
+            want_evo = self.evo1_ids(self.state.get('applied'), self.state.get('classic'))
+            have_evo = self.applied_evo1()
+            if have_evo is None and want_evo:
+                return True, '新增了「一代进化动画」（进化卡牌放左上角），需要重新替换一次'
+            if have_evo is not None and have_evo != want_evo:
+                return True, '主战者「一代 / 二代进化动画」的选择有变化'
+            if want_evo and have_evo == want_evo:
+                try:
+                    sts = hotfix.status(self.data_dir)
+                    act = hotfix._active_copy([st['path'] for st in sts])
+                    if any(st['path'] == act and (st.get('evo') != 'patched'
+                                                  or sorted(st.get('evo_ids') or []) != want_evo) for st in sts):
+                        return True, '游戏更新了代码文件，一代进化动画需要重新替换一次'
+                except Exception:
+                    pass
         if self.state.get('classic') and self.state.get('classic_algo') != classic.ALGO_VER:
             # 一代主战者的生成方式更新了（2026-12-01：换了新版工具后自动检查仍说「替换仍然有效」，游戏里还是旧效果）
             return True, '工具更新了一代主战者的生成方式（赛马娘进化、待机动画等），需要重新替换一次'

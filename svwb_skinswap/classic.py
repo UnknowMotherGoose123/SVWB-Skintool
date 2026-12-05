@@ -9,7 +9,7 @@ import json
 import re
 
 SPINE_VERSION = '4.2.38'
-ALGO_VER = 'classic-2026.12.04-8'     # 生成算法有变化时改这里，让结果缓存失效
+ALGO_VER = 'classic-2026.12.04-9'     # 生成算法有变化时改这里，让结果缓存失效
 
 
 # ------------------------------------------------------------------ Spine 3.8 JSON → 4.2 JSON
@@ -824,9 +824,12 @@ def add_vs_clip(d, x_max=VS_CLIP_X):
 
 
 def skeleton_names_of(skel_bytes):
-    """二代模型里原骨骼（二进制 .skel）的动作名，读不了返回 []。"""
+    """二代模型里原骨骼（二进制 .skel，个别是 JSON）的动作名，读不了返回 []。"""
     try:
         from . import spine as _spine
+        js = _spine._json_skel(skel_bytes)
+        if js is not None:
+            return list(js.get('animations') or {})
         return _spine.Skel(skel_bytes).animation_names()
     except Exception:
         return []
@@ -965,12 +968,14 @@ def rewrite_spine_bundle(data_a, kind, leader, pack, head=None, budget=None):
     env = UnityPy.load(data_a)
     tas = [o for o in env.objects if o.type.name == 'TextAsset']
     skels = [(o, o.read()) for o in tas]
-    skels = [(o, d) for o, d in skels if d.m_Name.endswith('.skel')]
+    # 骨骼一般是二进制 .skel；阿尼亚（1406）的模型、对战立绘存成 .json（2026-12-04 全量测试发现，原来直接报「包里没有 Spine 骨骼」）
+    skels = [(o, d) for o, d in skels if d.m_Name.endswith(('.skel', '.json'))]
     if not skels:
         raise ValueError('包里没有 Spine 骨骼')
     # 主骨骼：最大的那个（有的包另带背景骨骼 *_bg）
     o_sk, d_sk = max(skels, key=lambda x: len(_script_bytes(x[1])))
-    base = d_sk.m_Name[:-len('.skel')]
+    sk_name = d_sk.m_Name
+    base = sk_name[:-len('.skel')] if sk_name.endswith('.skel') else sk_name[:-len('.json')]
     names = skeleton_names_of(_script_bytes(d_sk)) or ['00_idle']
     d_at = next((o.read() for o in tas if o.read().m_Name == base + '.atlas'), None)
     tex = next((o.read() for o in env.objects if o.type.name == 'Texture2D' and o.read().m_Name == base), None)
@@ -993,6 +998,16 @@ def rewrite_spine_bundle(data_a, kind, leader, pack, head=None, budget=None):
     place = skel.pop('_place', (1.0, 0.0, 0.0))
     wb_bytes = _script_bytes(d_sk)
     inject_wb_events(skel, wb_bytes, zero_evo=kind == 'class' and bool((leader.get('files') or {}).get('evo_se')))
+    if kind == 'vs' and VS_TRIM and not leader.get('static'):
+        # 入场立绘只播待机、还被立绘框裁掉下半身，却装着整张战斗模型贴图（进化部件、特效都在）：
+        # 要放进二代原文件大小，只能整张缩小（2026-12-05 全量测试：83 位缩到 63%～95%，用户反馈入场立绘糊）。
+        # 去掉用不到的附件、剩下的图块排紧，省出来的空间让纹理保持原尺寸甚至放大
+        try:
+            tr = trim_vs_atlas(skel, img, page_text)
+            if tr:
+                img, page_text = tr
+        except Exception as ex:
+            print(f'[一代主战者] 入场立绘贴图精简失败，用整张贴图：{ex!r}', flush=True)
     img_orig = img
     upscaled_wh = None if leader.get('static') else _nonstatic_target_wh(
         img_orig, kind, bool(bg_n), tex.m_TextureFormat, budget)
@@ -1060,7 +1075,7 @@ def rewrite_spine_bundle(data_a, kind, leader, pack, head=None, budget=None):
         print(f'[一代主战者] 超分后 {len(out)} > 预算 {budget}，改用 {retry_img.size} 重试', flush=True)
         env2 = UnityPy.load(data_a)
         tas2 = [o.read() for o in env2.objects if o.type.name == 'TextAsset']
-        sk2 = max((d for d in tas2 if d.m_Name == base + '.skel'), key=lambda d: len(_script_bytes(d)))
+        sk2 = max((d for d in tas2 if d.m_Name == sk_name), key=lambda d: len(_script_bytes(d)))
         at2 = next(d for d in tas2 if d.m_Name == base + '.atlas')
         tx2 = next(o.read() for o in env2.objects if o.type.name == 'Texture2D' and o.read().m_Name == base)
         skel_retry = copy.deepcopy(skel_pre) if retry_img is not img_orig else skel_pre
@@ -1068,14 +1083,14 @@ def rewrite_spine_bundle(data_a, kind, leader, pack, head=None, budget=None):
         if retry_img is not img_orig and len(out) > budget:
             env3 = UnityPy.load(data_a)
             tas3 = [o.read() for o in env3.objects if o.type.name == 'TextAsset']
-            sk3 = max((d for d in tas3 if d.m_Name == base + '.skel'), key=lambda d: len(_script_bytes(d)))
+            sk3 = max((d for d in tas3 if d.m_Name == sk_name), key=lambda d: len(_script_bytes(d)))
             at3 = next(d for d in tas3 if d.m_Name == base + '.atlas')
             tx3 = next(o.read() for o in env3.objects if o.type.name == 'Texture2D' and o.read().m_Name == base)
             out, skel_bytes, atlas_str, pma_img = _pack_variant(env3, sk3, at3, tx3, img_orig, skel_pre)
     if leader.get('static') and tex.m_TextureFormat == 25 and budget and len(out) > budget:
         env2 = UnityPy.load(data_a)
         tas2 = [o.read() for o in env2.objects if o.type.name == 'TextAsset']
-        sk2 = max((d for d in tas2 if d.m_Name == base + '.skel'), key=lambda d: len(_script_bytes(d)))
+        sk2 = max((d for d in tas2 if d.m_Name == sk_name), key=lambda d: len(_script_bytes(d)))
         at2 = next(d for d in tas2 if d.m_Name == base + '.atlas')
         tx2 = next(o.read() for o in env2.objects if o.type.name == 'Texture2D' and o.read().m_Name == base)
         sk2.m_Name = base + '.json'
@@ -2372,6 +2387,194 @@ def _atlas_regions(img, atlas_text):
     kx, ky = W1 / float(m.group(1)), H1 / float(m.group(2))
     return [(n, int(w) * kx, int(h) * ky) for n, w, h in
             re.findall(r'\n(\S+)\n\s*rotate: \w+\n\s*xy: \d+, \d+\n\s*size: (\d+), (\d+)', '\n' + text)]
+
+
+VS_TRIM = True          # 入场立绘只保留用得到的图块（trim_vs_atlas）；对照测试时可关掉
+
+
+def _prune_unused_attachments(skel):
+    """删掉骨骼里永远不会显示的带贴图附件（不是任何插槽的初始附件，也不在任何动作的附件切换里），
+    连带删掉它们的变形时间轴。返回还要用的图集区域名集合；有序列帧附件（sequence）等不好判断的情况返回 None（不精简）。"""
+    skins = skel.get('skins')
+    if isinstance(skins, dict):
+        skins = [{'name': k, 'attachments': v} for k, v in skins.items()]
+        skel['skins'] = skins
+    if not skins:
+        return None
+    used = {(s['name'], s['attachment']) for s in skel.get('slots') or [] if s.get('attachment')}
+    for a in (skel.get('animations') or {}).values():
+        for sn, tl in (a.get('slots') or {}).items():
+            for k in tl.get('attachment') or []:
+                if k.get('name'):
+                    used.add((sn, k['name']))
+    textured = ('region', 'mesh', 'linkedmesh')
+    # 用到的链接网格，它的父网格也得留着
+    for s in skins:
+        for sn, m in (s.get('attachments') or {}).items():
+            for an, att in m.items():
+                if att.get('sequence'):
+                    return None
+                if (sn, an) in used and att.get('type') == 'linkedmesh' and att.get('parent'):
+                    used.add((sn, att['parent']))
+    removed, paths = set(), set()
+    for s in skins:
+        atts = s.get('attachments') or {}
+        for sn in list(atts):
+            m = atts[sn]
+            for an in list(m):
+                att = m[an]
+                if att.get('type', 'region') not in textured:
+                    continue
+                if (sn, an) in used:
+                    paths.add(att.get('path', an))
+                else:
+                    del m[an]
+                    removed.add((s.get('name'), sn, an))
+            if not m:
+                del atts[sn]
+    if not removed:
+        return paths
+    for a in (skel.get('animations') or {}).values():
+        for key in ('attachments', 'deform'):
+            tl = a.get(key)
+            if not tl:
+                continue
+            for skn in list(tl):
+                for sn in list(tl[skn]):
+                    for an in list(tl[skn][sn]):
+                        if (skn, sn, an) in removed:
+                            del tl[skn][sn][an]
+                    if not tl[skn][sn]:
+                        del tl[skn][sn]
+                if not tl[skn]:
+                    del tl[skn]
+            if not tl:
+                del a[key]
+    return paths
+
+
+def _skyline_pack(sizes, PW, m=1, gap=0):
+    """把 [(名字, 宽, 高)]（像素）排进宽 PW 的贴图：Skyline 紧凑排图，优先放 y 最低、横向放得下的区段。
+    位置按 m 像素对齐，图块之间留 gap 像素。返回 ({名字: (x, y)}, 总高)。"""
+    sky = [[0, PW, m]]
+    pos = {}
+    for nm, w, h in sorted(sizes, key=lambda x: (-x[2], -x[1])):
+        pad = max(m, gap)
+        need_m = 0 if w + pad > PW else pad
+        w2 = min(PW, w + (-w % m) + need_m)
+        h2 = h + (-h % m) + pad
+        best = None
+        for i0 in range(len(sky)):
+            px = pad if (i0 == 0 and sky[0][0] == 0 and w + 2 * pad <= PW) else sky[i0][0]
+            px += -px % m
+            if px + w2 > PW:
+                continue
+            py, i1 = sky[i0][2], i0
+            while i1 < len(sky) and sky[i1][1] < px + w2:
+                py = max(py, sky[i1][2])
+                i1 += 1
+            if i1 >= len(sky):
+                continue
+            py = max(py, sky[i1][2])
+            cand = (py, px, i0, i1)
+            if best is None or cand < best:
+                best = cand
+        if best is None:
+            py = max(s[2] for s in sky)
+            px = 0 if w2 >= PW else pad
+            pos[nm] = (px, py)
+            sky = [[0, PW, py + h2]]
+            continue
+        py, px, i0, i1 = best
+        pos[nm] = (px, py)
+        new_sky = [list(s) for s in sky[:i0]]
+        if px > sky[i0][0]:
+            new_sky.append([sky[i0][0], px, sky[i0][2]])
+        new_sky.append([px, px + w2, py + h2])
+        if sky[i1][1] > px + w2:
+            new_sky.append([px + w2, sky[i1][1], sky[i1][2]])
+        new_sky.extend(list(s) for s in sky[i1 + 1:])
+        merged = []
+        for s0 in new_sky:
+            if merged and merged[-1][2] == s0[2] and merged[-1][1] == s0[0]:
+                merged[-1][1] = s0[1]
+            else:
+                merged.append(s0)
+        sky = merged
+    return pos, max(s[2] for s in sky)
+
+
+def trim_vs_atlas(skel, img, atlas_text):
+    """入场立绘：删掉永远不显示的附件（_prune_unused_attachments），图集只留还要用的区域、重新排紧。
+    区域的旋转、裁边、原始尺寸等属性原样保留，只改位置（贴图像素和图集坐标比例不是 1:1 时按比例换算，保留亚像素偏移）。
+    返回 (新贴图, 新图集文本)；不需要或做不了返回 None（此时骨骼可能已删掉无用附件，但旧图集仍然完整可用）。"""
+    import math
+    from PIL import Image
+    text = atlas_text.replace('\r\n', '\n')
+    if sum(1 for ln in text.split('\n') if ln.strip().lower().endswith('.png')) != 1:
+        return None
+    keep = _prune_unused_attachments(skel)
+    if keep is None:
+        return None
+    head, regions, cur = [], [], None
+    for ln in text.rstrip('\n').split('\n'):
+        st = ln.strip()
+        if cur is None and (not st or ':' in st or st.lower().endswith('.png')):
+            head.append(ln)
+            continue
+        if not st:
+            continue
+        if ':' not in st:
+            cur = {'name': st, 'lines': []}
+            regions.append(cur)
+            continue
+        k, v = (x.strip() for x in st.split(':', 1))
+        cur[k] = v.replace(' ', '')
+        cur['lines'].append((k, ln))
+    si = next((i for i, ln in enumerate(head) if ln.replace(' ', '').lower().startswith('size:')), None)
+    if si is None or not regions:
+        return None
+    img = img.convert('RGBA')
+    W1, H1 = img.size
+    Wa, Ha = (float(v) for v in head[si].split(':', 1)[1].split(','))
+    ax, ay = Wa / W1, Ha / H1
+    kept = [r for r in regions if r['name'] in keep]
+    if len(kept) == len(regions) or not kept:
+        return None
+    tiles = []
+    for r in kept:
+        if 'xy' not in r or 'size' not in r:
+            return None
+        x, y = (float(v) for v in r['xy'].split(','))
+        w, h = (float(v) for v in r['size'].split(','))
+        if r.get('rotate', 'false') not in ('false', '0'):
+            w, h = h, w                                   # 旋转的区域在贴图里占 高×宽
+        px0, py0 = math.floor(x / ax), math.floor(y / ay)
+        px1, py1 = min(W1, math.ceil((x + w) / ax)), min(H1, math.ceil((y + h) / ay))
+        if px1 <= px0 or py1 <= py0:
+            return None
+        tiles.append((r, img.crop((px0, py0, px1, py1)), (x - px0 * ax, y - py0 * ay)))
+    area = sum(t.width * t.height for _r, t, _o in tiles)
+    m = max(1, round(1 / min(ax, ay)))
+    PW = min(W1, max(max(t.width for _r, t, _o in tiles) + 4, int(math.sqrt(area * 1.25))))
+    PW += -PW % 4
+    pos, newH = _skyline_pack([(i, t.width, t.height) for i, (_r, t, _o) in enumerate(tiles)], PW, m, gap=2)
+    newH += -newH % 4
+    if newH > 8192 or PW * newH >= W1 * H1 * 0.97:
+        return None
+    canvas = Image.new('RGBA', (PW, newH), (0, 0, 0, 0))
+    out = head[:]
+    out[si] = f'size: {round(PW * ax)},{round(newH * ay)}'
+    for i, (r, t, (ox, oy)) in enumerate(tiles):
+        px, py = pos[i]
+        canvas.paste(t, (px, py))
+        nx, ny = px * ax + ox, py * ay + oy
+        out.append(r['name'])
+        for k, ln in r['lines']:
+            if k == 'xy':
+                ln = f'  xy: {round(nx)}, {round(ny)}'
+            out.append(ln)
+    return canvas, '\n'.join(out) + '\n'
 
 
 def _repack_static(img, atlas_text, extra, drop_evolve=False, evolve_keep=None, width=None):

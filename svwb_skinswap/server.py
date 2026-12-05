@@ -35,7 +35,7 @@ from .core import (
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗工具箱'
-VERSION = '2.3.7'
+VERSION = '2.3.8'
 # 一代主战者（怀旧服）功能：发版默认隐藏入口；用户自用版需要打开（当前安装的 exe 里是 True）
 CLASSIC_ENABLED = True
 PREFERRED_PORT = 47321
@@ -522,6 +522,9 @@ class Backend:
                 'server': self.server_info(),
                 'plan': [self._plan_item(x) for x in swap_list(plan)],
                 'applied': [self._plan_item(x) for x in swap_list(applied)],
+                # 二代换皮里打开了「一代进化动画」的目标皮肤；evoApplied = 已经替换进游戏的进化卡牌放左上角名单
+                'swapEvo1': self._swap_evo1(),
+                'evoApplied': [str(x) for x in ((self.sw.applied_evo1() or []) if self.sw and not self.demo else [])],
                 'parts': PART_KEYS,
                 'dirty': (sorted(swap_list(eng), key=repr) != sorted(eng_applied, key=repr)
                           or sorted(self._card_art()) != sorted(self._card_art_applied())
@@ -539,6 +542,8 @@ class Backend:
                           or bool(self._classic_applied() and self.sw and not self.demo
                                   and self.sw.applied_noframe()
                                   != sorted(set(self._classic_noframe()) & {a for a, _c in self._classic_plan()}))
+                          or bool(self.sw and not self.demo
+                                  and (self.sw.applied_evo1() or []) != self.sw.evo1_ids(eng, self._classic_plan()))
                           or bool(self.sw and not self.demo and self.sw.logic_stale())),
                 'classic': self._classic_state(),
                 'cardArt': self._card_art(),
@@ -772,7 +777,7 @@ class Backend:
     # ------------------------------------------------------------ 配置方案（保存/载入替换方案和设置）
     PROFILE_KEYS = ('swaps', 'home_swaps', 'sleeves', 'card_art', 'card_quiet', 'card_style', 'card_style_keepvoice',
                     'card_style_voice', 'card_faces', 'classic', 'fps120', 'auto_rescan', 'ui',
-                    'frame_gold', 'foil_scenes', 'names', 'classic_frames', 'classic_noframe')
+                    'frame_gold', 'foil_scenes', 'names', 'classic_frames', 'classic_noframe', 'classic_evo1', 'swap_evo1')
 
     def _profiles_path(self):
         return os.path.join(self.data_dir, 'profiles.json')
@@ -1729,6 +1734,28 @@ class Backend:
             return [a for a, _c in self._classic_plan()]
         return []
 
+    def _swap_evo1(self):
+        """二代换皮里打开了「一代进化动画」（进化卡牌放左上角）的目标皮肤，默认关闭（2026-12-05）。"""
+        return [str(x) for x in self.cfg.get('swap_evo1') or []]
+
+    def set_swap_evo(self, target, on):
+        """二代换皮的某一组要不要用一代进化动画。改完点「一键替换」生效。"""
+        a = str(target or '')
+        if not a.isdigit():
+            raise ApiError('皮肤编号不对')
+        with self.lock:
+            cur = [x for x in self._swap_evo1() if x != a]
+            if on:
+                cur.append(a)
+            self.cfg['swap_evo1'] = sorted(cur)
+            self._save_cfg()
+        self._sync_classic(self.sw)
+        return self.state()
+
+    def _classic_evo1(self):
+        """打开了「一代进化动画」（进化卡牌放左上角）的目标皮肤；默认关闭，其余照二代原样（2026-12-05）。"""
+        return [str(x) for x in self.cfg.get('classic_evo1') or []]
+
     def _classic_applied(self):
         if not self.sw or self.demo:
             return []
@@ -1741,6 +1768,8 @@ class Backend:
         sw.classic = self._classic_plan()
         sw.classic_frames = True                 # 全局开关不用了，改成每一组单独选（classic_noframe）
         sw.classic_noframe = set(self._classic_noframe())
+        sw.classic_evo1 = set(self._classic_evo1())
+        sw.swap_evo1 = set(self._swap_evo1())
         sw.sleeve1 = self._sleeve1_pack()
 
     # ------------------------------------------------------------ 一代卡背数据包（卡背选项卡里当来源用）
@@ -1838,10 +1867,16 @@ class Backend:
         pk = self._classic_pack()
         nf = set(self._classic_noframe())
         nf_done = set(self.sw.applied_noframe()) if self.sw and not self.demo else set()
+        e1 = set(self._classic_evo1())
+        e1_done = self.sw.applied_evo1() if self.sw and not self.demo else None
+        e1_done = {str(x) for x in e1_done} if e1_done is not None else None
+        intl = bool(self.sw and not self.demo and self.sw.is_intl())
         return {'pack': {'count': len(pk.leaders), 'made': pk.meta.get('made', ''), 'size': os.path.getsize(pk.path),
-                         'texts': bool(pk.meta.get('texts'))} if pk else None,
-                'plan': [{'target': a, 'source': c, 'frame': a not in nf} for a, c in self._classic_plan()],
-                'applied': [{'target': a, 'source': c, 'frame': a not in nf_done} for a, c in self._classic_applied()],
+                         'texts': bool(pk.meta.get('texts')), 'upscaled': str(pk.meta.get('upscaled') or '')} if pk else None,
+                'plan': [{'target': a, 'source': c, 'frame': a not in nf, 'evo1': a in e1} for a, c in self._classic_plan()],
+                'applied': [{'target': a, 'source': c, 'frame': a not in nf_done,
+                             'evo1': bool(e1_done is not None and a in e1_done)} for a, c in self._classic_applied()],
+                'evoSupported': not intl,
                 'importing': bool(self.task and self.task.get('kind') == 'import')}
 
     def classic_payload(self):
@@ -2054,9 +2089,11 @@ class Backend:
             seen.add(a)
             out.append([a, c])
         noframe = sorted({str(p.get('target')) for p in pairs if p.get('frame') is False} & {a for a, _c in out})
+        evo1 = sorted({str(p.get('target')) for p in pairs if p.get('evo1') is True} & {a for a, _c in out})
         with self.lock:
             self.cfg['classic'] = out
             self.cfg['classic_noframe'] = noframe
+            self.cfg['classic_evo1'] = evo1
             self._save_cfg()
         self._sync_classic(self.sw)
         return self.state()
@@ -2092,6 +2129,16 @@ class Backend:
                         cur['bgAlpha'] = max(0, min(95, int(ui['bgAlpha'])))
                     except (TypeError, ValueError):
                         pass
+                # 有背景图片时，界面三块各自的透明度（0 = 不透明）：左侧菜单和顶栏 / 选择卡 / 右栏替换方案
+                if isinstance(ui.get('glassA'), dict):
+                    ga = dict(cur.get('glassA') or {})
+                    for k in ('side', 'pick', 'rp'):
+                        try:
+                            if k in ui['glassA']:
+                                ga[k] = max(0, min(90, int(ui['glassA'][k])))
+                        except (TypeError, ValueError):
+                            pass
+                    cur['glassA'] = ga
                 self.cfg['ui'] = cur
             self._save_cfg()
         return self.state()
@@ -2960,6 +3007,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.import_classic(body.get('path')))
             if path == '/api/classic/plan':
                 return self._json(b.set_classic(body.get('pairs')))
+            if path == '/api/swap_evo':
+                return self._json(b.set_swap_evo(body.get('target'), bool(body.get('on'))))
             if path == '/api/classic/frames':
                 return self._json(b.set_classic_frames(body.get('on')))
             if path == '/api/home_swaps':

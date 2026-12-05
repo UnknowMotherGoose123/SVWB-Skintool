@@ -1161,6 +1161,227 @@ def _foil_fix_edits(raw, unpatch=False):
     return None
 
 
+
+# ------------------------------------------------------------------ 一代主战者：进化时卡牌放左上角
+# 随从进化时，放大的卡牌停在哪、多大，由 BattleParameter 里按屏幕比例的几组参数决定（EvolveStartPath、EvolveCardScale…）。
+# 游戏按主战者的 SkinType 选：豪华皮肤（SkinType 1）用 HighRank 那组——卡牌在左上角、约半屏高，人物特写在右；
+# 其它皮肤用普通那组——卡牌在中间偏左、几乎占满屏高。一代主战者的进化是全屏特写、脸在正中，普通那组会把脸挡住。
+# 补丁：BattleView.GetEvolveAspectRatioSetting / GetOpponentEvolveAspectRatioSetting 开头加一段——
+#   当前（我方/对方）主战者的皮肤编号在名单里，就改用 GetHighRankEvolveAspectRatioSetting（豪华皮肤那组卡牌位置），
+#   其余照原逻辑。演出流程（EvolveVfx）不变，只换卡牌的位置/大小参数；名单外的主战者完全不受影响。
+# 新函数体和尾部记录写在最后一个节末尾（和普卡闪卡同样的做法），MethodDef 的 RVA 指过去；还原时指回、清零。
+EVO_MAGIC_BEG = b'SVWBEVOC1'
+EVO_MAGIC_END = b'1COVEBWVS'
+EVO_SITES = (('GetEvolveAspectRatioSetting', 'get_AllyLeaderView'),
+             ('GetOpponentEvolveAspectRatioSetting', 'get_OppoLeaderView'))
+EVO_USE = 'GetHighRankEvolveAspectRatioSetting'
+EVO_MAX_IDS = 4000
+
+
+def norm_evo_ids(ids):
+    out = set()
+    for x in ids or ():
+        try:
+            v = int(x)
+        except (TypeError, ValueError):
+            continue
+        if 0 < v < 0x7FFFFFFF:
+            out.add(v)
+    return tuple(sorted(out))[:EVO_MAX_IDS]
+
+
+def _evo_find_footer(a):
+    """已打的一代进化补丁的尾部记录：{'blob_off','blob_len','orig_vsz','entries':[(row, orig_rva, new_rva)],
+    'ids': (...), 'at_sec_end'}；没有返回 None。"""
+    if not a.sec_hdrs:
+        return None
+    _nm, _hoff, vsz, _va, rsz, rptr = a.sec_hdrs[-1]
+    seg_end = rptr + min(len(a.raw) - rptr, max(vsz, rsz))
+    seg = bytes(a.raw[rptr:seg_end])
+    pos = seg.find(EVO_MAGIC_BEG)
+    while pos >= 0:
+        meta = rptr + pos + len(EVO_MAGIC_BEG)
+        if meta + 12 <= seg_end:
+            total_len, orig_vsz, cnt, nids = struct.unpack_from('<IIHH', a.raw, meta)
+            end_tag = meta + 12 + 12 * cnt + 4 * nids
+            if cnt <= 8 and end_tag + len(EVO_MAGIC_END) + 4 <= seg_end and \
+                    bytes(a.raw[end_tag:end_tag + len(EVO_MAGIC_END)]) == EVO_MAGIC_END and \
+                    struct.unpack_from('<I', a.raw, end_tag + len(EVO_MAGIC_END))[0] == total_len:
+                fend = end_tag + len(EVO_MAGIC_END) + 4
+                blob_off = fend - total_len
+                if blob_off >= rptr:
+                    entries = [struct.unpack_from('<III', a.raw, meta + 12 + 12 * i) for i in range(cnt)]
+                    ids = struct.unpack_from('<%dI' % nids, a.raw, meta + 12 + 12 * cnt) if nids else ()
+                    return {'blob_off': blob_off, 'blob_len': total_len, 'orig_vsz': orig_vsz,
+                            'entries': entries, 'ids': tuple(ids), 'at_sec_end': fend == rptr + vsz}
+        pos = seg.find(EVO_MAGIC_BEG, pos + 1)
+    return None
+
+
+def _evo_entries_ok(a, info):
+    return all(struct.unpack_from('<I', a.raw, a.m_start + (row - 1) * a.m_size)[0] == new_rva
+               and _body_ok(a, new_rva) for row, _o, new_rva in info['entries'])
+
+
+def _evo_unpatch_raw(raw):
+    """去掉一代进化补丁：MethodDef RVA 指回原函数、清零新函数块，补丁块在节末尾时把节缩回去。返回 (bytes, 是否改了)。"""
+    raw = bytearray(raw)
+    a = _Asm(raw)
+    info = _evo_find_footer(a)
+    if not info:
+        return bytes(raw), False
+    for row, orig_rva, new_rva in info['entries']:
+        if 1 <= row <= a.n_methods:
+            q = a.m_start + (row - 1) * a.m_size
+            cur_rva = struct.unpack_from('<I', raw, q)[0]
+            if cur_rva == new_rva or not _body_ok(a, cur_rva):
+                struct.pack_into('<I', raw, q, orig_rva)
+    boff, blen = info['blob_off'], info['blob_len']
+    _nm, hoff, _vsz, va, rsz, rptr = a.sec_hdrs[-1]
+    raw[boff:boff + blen] = b'\x00' * blen
+    if info['at_sec_end']:
+        trailer = bytes(raw[rptr + rsz:])
+        new_vsz = info['orig_vsz']
+        new_rsz = _align(new_vsz, a.file_align)
+        out = bytearray(raw[:rptr + new_rsz])
+        if len(out) < rptr + new_rsz:
+            out += b'\x00' * (rptr + new_rsz - len(out))
+        out += trailer
+        struct.pack_into('<I', out, hoff + 8, new_vsz)
+        struct.pack_into('<I', out, hoff + 16, new_rsz)
+        struct.pack_into('<I', out, a.opt + 56, _align(va + new_vsz, a.sect_align))
+        return bytes(out), True
+    return bytes(raw), True
+
+
+def _evo_bodies(a, ids):
+    """按名单生成两个新函数体：[(MethodDef 行, 原 RVA, 新方法体)]。认不出代码抛 HotfixError。"""
+    ns = 'Wizard2.View'
+    bv = a.methods_of(ns, 'BattleView')
+    if not bv:
+        raise HotfixError('找不到 BattleView（游戏代码可能更新了）')
+
+    def one(name):
+        hits = [(r, rva) for r, (nm, rva) in bv.items() if nm == name and rva]
+        if len(hits) != 1:
+            raise HotfixError(f'找不到唯一的 BattleView.{name}（找到 {len(hits)} 个）')
+        return hits[0]
+    calc_tok = _method_tok(a, ns, 'EvolveViewAspectRatioSettings', 'CalcAspectSetting')
+    idnum_tok = _method_tok(a, ns, 'BattleLeaderView', 'get_IdNumber')
+    use_row, use_rva = one(EVO_USE)
+    calc_pat = b'\x28' + struct.pack('<I', calc_tok)
+    for row, rva in ((use_row, use_rva),):
+        mb = _parse_method_blob(a, rva)
+        if calc_pat not in mb['code'] or mb['eh']:
+            raise HotfixError(f'BattleView.{EVO_USE} 结构和预期不一样（游戏代码可能更新了）')
+    use_tok = 0x06000000 | use_row
+    out = []
+    for site, leader in EVO_SITES:
+        row, rva = one(site)
+        lrow, _lrva = one(leader)
+        mb = _parse_method_blob(a, rva)
+        code = mb['code']
+        if mb['is_tiny'] or mb['eh'] or calc_pat not in code or code[-1] != 0x2A or len(code) > 0x100:
+            raise HotfixError(f'BattleView.{site} 结构和预期不一样（游戏代码可能更新了，或已经打过补丁）')
+        p = bytearray()
+        p += b'\x02\x28' + struct.pack('<I', 0x06000000 | lrow)   # ldarg.0; call get_XxxLeaderView
+        p += b'\x25\x2D\x06'                                     # dup; brtrue.s HAS
+        p += b'\x26\x38'                                         # pop; br ORIG（rel32 稍后填）
+        br_orig = [len(p)]
+        p += b'\x00\x00\x00\x00'
+        p += b'\x28' + struct.pack('<I', idnum_tok)             # HAS: call BattleLeaderView.get_IdNumber
+        beqs = []
+        for v in ids:
+            p += b'\x25\x20' + struct.pack('<i', v) + b'\x3B'   # dup; ldc.i4 v; beq HIT
+            beqs.append(len(p))
+            p += b'\x00\x00\x00\x00'
+        p += b'\x26\x38'                                         # pop; br ORIG
+        br_orig.append(len(p))
+        p += b'\x00\x00\x00\x00'
+        hit = len(p)
+        p += b'\x26\x02\x03\x28' + struct.pack('<I', use_tok) + b'\x2A'   # HIT: pop; ldarg.0; ldarg.1; call; ret
+        orig_at = len(p)
+        for at in br_orig:
+            struct.pack_into('<i', p, at, orig_at - (at + 4))
+        for at in beqs:
+            struct.pack_into('<i', p, at, hit - (at + 4))
+        blob = _pack_method_blob(max(mb['maxs'], 4), mb['lsig'], bytes(p) + code, (), mb.get('init_locals', True))
+        out.append((row, rva, blob))
+    return out
+
+
+def _evo_apply_raw(raw, ids):
+    """把一代进化补丁（名单 ids）写进明文 PE，返回 (新字节, 是否改了)。ids 为空就是去掉补丁。"""
+    norm = norm_evo_ids(ids)
+    a = _Asm(bytearray(raw))
+    cur = _evo_find_footer(a)
+    if cur and cur['ids'] == norm and norm and _evo_entries_ok(a, cur):
+        return bytes(raw), False
+    changed = False
+    if cur:
+        raw, changed = _evo_unpatch_raw(raw)
+        a = _Asm(bytearray(raw))
+    if not norm:
+        return bytes(raw), changed
+    bodies = _evo_bodies(a, norm)
+    raw = bytearray(raw)
+    _nm, hoff, vsz, va, rsz, rptr = a.sec_hdrs[-1]
+    pe_end = rptr + rsz
+    if pe_end > len(raw) or len(raw) - pe_end > 4096:
+        raise HotfixError('PE 结尾结构与预期不一致')
+    trailer = bytes(raw[pe_end:])
+    start = _align(vsz, 16)
+    if start > rsz:
+        raise HotfixError('最后一个节长度异常')
+    buf = bytearray()
+    entries = []
+    for row, orig_rva, bbytes in bodies:
+        buf += b'\x00' * (_align(len(buf), 4) - len(buf))
+        entries.append((row, orig_rva, va + start + len(buf)))
+        buf += bbytes
+    buf += b'\x00' * (_align(len(buf), 4) - len(buf))
+    footer_len = len(EVO_MAGIC_BEG) + 12 + 12 * len(entries) + 4 * len(norm) + len(EVO_MAGIC_END) + 4
+    total_len = (start - vsz) + len(buf) + footer_len
+    buf += EVO_MAGIC_BEG + struct.pack('<IIHH', total_len, vsz, len(entries), len(norm))
+    for e in entries:
+        buf += struct.pack('<III', *e)
+    buf += struct.pack('<%dI' % len(norm), *norm)
+    buf += EVO_MAGIC_END + struct.pack('<I', total_len)
+    new_vsz = start + len(buf)
+    new_rsz = _align(new_vsz, a.file_align)
+    out = bytearray(raw[:rptr + start]) + buf
+    out += b'\x00' * (rptr + new_rsz - len(out))
+    out += trailer
+    struct.pack_into('<I', out, hoff + 8, new_vsz)
+    struct.pack_into('<I', out, hoff + 16, new_rsz)
+    struct.pack_into('<I', out, a.opt + 56, _align(va + new_vsz, a.sect_align))
+    a2 = _Asm(out)
+    for row, _orig_rva, body_rva in entries:
+        struct.pack_into('<I', out, a2.m_start + (row - 1) * a2.m_size, body_rva)
+    if not _evo_entries_ok(_Asm(out), _evo_find_footer(_Asm(out)) or {'entries': [(0, 0, 0)]}):
+        raise HotfixError('一代进化补丁写完校验没通过')
+    return bytes(out), True
+
+
+def _evo_state(a):
+    """{'evo': 'orig'|'patched'|'partial'|'unknown', 'evo_ids': [...], 'evo_why': ''}"""
+    try:
+        info = _evo_find_footer(a)
+        if not info:
+            _evo_bodies(a, (1,))
+            return {'evo': 'orig', 'evo_ids': []}
+        return {'evo': 'patched' if _evo_entries_ok(a, info) else 'partial', 'evo_ids': list(info['ids'])}
+    except HotfixError as ex:
+        return {'evo': 'unknown', 'evo_ids': [], 'evo_why': str(ex)}
+
+
+def _evo_strip(raw):
+    """原始（可能带 0x5A 头）文件字节 -> 去掉一代进化补丁后的字节（没有补丁返回 None）。"""
+    plain = _plain(raw)
+    new_plain, changed = _evo_unpatch_raw(bytes(plain))
+    return _encode_like(raw, new_plain) if changed else None
+
+
 def repair(data_dir):
     """检查所有副本，高级异画或普卡闪卡的入口坏了就指回原版。返回修好的副本路径列表。"""
     fixed = []
@@ -1171,10 +1392,19 @@ def repair(data_dir):
             if edits:
                 _write_at(p, edits)
                 raw = gamefs.FS.read(p)
+            evo_fixed = False
+            ea = _Asm(_plain(raw))
+            einfo = _evo_find_footer(ea)
+            if einfo and not _evo_entries_ok(ea, einfo):
+                stripped = _evo_strip(raw)
+                if stripped is not None:
+                    gamefs.FS.write_atomic(p, stripped)
+                    raw = stripped
+                    evo_fixed = True
             repaired = _foil_fix_edits(raw, unpatch=False)
             if repaired is not None:
                 gamefs.FS.write_atomic(p, repaired)
-            if edits or repaired is not None:
+            if edits or repaired is not None or evo_fixed:
                 fixed.append(p)
         except Exception:
             continue
@@ -1255,6 +1485,7 @@ def analyze(raw):
     except HotfixError as ex:
         out.update(frame_gold='unknown', frame_gold_why=str(ex), frame_gold_points=[])
     out.update(_foil_state(a))
+    out.update(_evo_state(a))
     return out
 
 
@@ -1321,17 +1552,20 @@ def status(data_dir):
             info = analyze(gamefs.FS.read(p))
         except Exception as ex:
             info = {'state': 'unknown', 'why': str(ex), 'points': [], 'home': 'unknown', 'home_point': None,
-                    'frame_gold': 'unknown', 'frame_gold_points': [], 'foil': 'unknown', 'foil_scenes': []}
+                    'frame_gold': 'unknown', 'frame_gold_points': [], 'foil': 'unknown', 'foil_scenes': [],
+                    'evo': 'unknown', 'evo_ids': []}
         out.append({'path': p, **info})
     return out
 
 
-def apply(data_dir, card=True, home=False, frame_gold=False, foil_scenes=()):
+def apply(data_dir, card=True, home=False, frame_gold=False, foil_scenes=(), evo_ids=()):
     """给所有副本打补丁（已打过的点跳过）。card：卡面异画；home：主页插画语音包；frame_gold：战场暗金框校验；
-    foil_scenes：普卡显示为闪卡的生效场景（'battle'|'deck'|'collection' 的子集）。
+    foil_scenes：普卡显示为闪卡的生效场景（'battle'|'deck'|'collection' 的子集）；
+    evo_ids：进化时卡牌放左上角（借豪华皮肤那组卡牌位置）的主战者皮肤编号（一代主战者用）。
     返回 (记录 {路径: [{'off', 'orig', 'new'} | {'foil': [...]}]}, 认不出的副本 [(路径, 原因)])。"""
     rec, bad, skipped = {}, [], []
     norm_foil = tuple(sc for sc in FOIL_SCENES if sc in set(foil_scenes or ()))
+    norm_evo = norm_evo_ids(evo_ids)
     repair(data_dir)                 # 旧版留下的坏入口（打开牌组/手牌卡死）先修好
     sts = status(data_dir)
     active = _active_copy([st['path'] for st in sts])
@@ -1373,6 +1607,15 @@ def apply(data_dir, card=True, home=False, frame_gold=False, foil_scenes=()):
         if todo:
             _write_at(p, [(off, new) for off, _, new in todo])
             items += [{'off': off, 'orig': orig.hex(), 'new': new.hex()} for off, orig, new in todo]
+        # 一代进化补丁写在最后一个节的最外层：先摘掉，等闪卡处理完再按新名单打回去
+        need_evo_op = bool(norm_evo) or st.get('evo') in ('patched', 'partial')
+        if need_evo_op and st.get('evo') in ('patched', 'partial'):
+            try:
+                stripped = _evo_strip(gamefs.FS.read(p))
+                if stripped is not None:
+                    gamefs.FS.write_atomic(p, stripped)
+            except HotfixError as ex:
+                bad.append((p, str(ex)))
         # 普卡显示闪卡：如果原本已打旧场景现在要修改/关闭，或需要新打，统一经 _foil_apply_raw 处理
         need_foil_op = bool(norm_foil) or st.get('foil') in ('patched', 'partial')
         if need_foil_op:
@@ -1391,6 +1634,21 @@ def apply(data_dir, card=True, home=False, frame_gold=False, foil_scenes=()):
                         items.append({'foil': list(norm_foil)})
                 except HotfixError as ex:
                     bad.append((p, str(ex)))
+        if norm_evo:
+            if st.get('evo') == 'unknown':
+                if stale:
+                    skipped.append((p, _copy_ver(os.path.dirname(p)), st.get('evo_why') or '找不到进化卡牌位置的代码'))
+                else:
+                    bad.append((p, st.get('evo_why') or '找不到进化卡牌位置的代码（游戏代码可能更新了）'))
+            else:
+                try:
+                    cur_raw = gamefs.FS.read(p)
+                    new_plain, changed = _evo_apply_raw(bytes(_plain(cur_raw)), norm_evo)
+                    if changed:
+                        gamefs.FS.write_atomic(p, _encode_like(cur_raw, new_plain))
+                    items.append({'evo': list(norm_evo)})
+                except HotfixError as ex:
+                    bad.append((p, str(ex)))
         if items:
             rec[p] = items
     return rec, bad, skipped
@@ -1404,6 +1662,14 @@ def revert(rec):
             items = [items]
         try:
             raw = bytearray(gamefs.FS.read(p))
+            evo_n = 0
+            try:
+                stripped = _evo_strip(bytes(raw))
+                if stripped is not None:
+                    raw = bytearray(stripped)
+                    evo_n = 1
+            except Exception:
+                pass
             # 高级异画判断按当前生效的元数据还原（开过 120 帧时元数据被搬走了，记录里的入口偏移是旧位置）
             try:
                 pre = _premium_fix_edits(_Asm(_plain(bytes(raw))), unpatch=True)
@@ -1424,7 +1690,7 @@ def revert(rec):
             if foil_clean is not None:
                 gamefs.FS.write_atomic(p, foil_clean)
                 n += 1
-            elif edits or pre:
+            elif edits or pre or evo_n:
                 gamefs.FS.write_atomic(p, bytes(raw))
                 n += 1
         except OSError:

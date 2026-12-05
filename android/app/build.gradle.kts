@@ -20,8 +20,8 @@ android {
         applicationId = "io.github.svtoolbox"
         minSdk = 24
         targetSdk = 36
-        versionCode = 7
-        versionName = "2.3.7"          // 和电脑版工具箱同一个版本号
+        versionCode = 8
+        versionName = "2.3.8"          // 和电脑版工具箱同一个版本号
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

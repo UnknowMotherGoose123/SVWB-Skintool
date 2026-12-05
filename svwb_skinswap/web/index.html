@@ -46,6 +46,18 @@
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z"/></symbol>
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.5 3.5 5.5 3.5 8.5s-1 6-3.5 8.5c-2.5-2.5-3.5-5.5-3.5-8.5s1-6 3.5-8.5z"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4.5 4.5v3.5H8"/><path d="M12 8v4.2l2.8 1.8"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.8 20a7.2 7.2 0 0 1 14.4 0"/></symbol>
+    <symbol id="i-cardplus" viewBox="0 0 24 24"><rect x="5" y="3.5" width="14" height="17" rx="2"/><path d="M12 8.5v7M8.5 12h7"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="4" y="4.5" width="16" height="15" rx="2"/><circle cx="9" cy="9.5" r="1.6"/><path d="M4.5 17l4.5-4.5 3.5 3.5 2.5-2.5 4.5 4.5"/></symbol>
+    <symbol id="i-frame" viewBox="0 0 24 24"><rect x="4.5" y="4.5" width="15" height="15" rx="2"/><rect x="8.5" y="8.5" width="7" height="7" rx="1"/></symbol>
+    <symbol id="i-pen" viewBox="0 0 24 24"><path d="M15.5 4.5l4 4L9 19H5v-4z"/><path d="M13 7l4 4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 4l8.5 4.5L12 13 3.5 8.5z"/><path d="M3.5 12.5L12 17l8.5-4.5"/><path d="M3.5 16.5L12 21l8.5-4.5"/></symbol>
+    <symbol id="i-puzzle" viewBox="0 0 24 24"><path d="M9 4.5h3.5v2a1.8 1.8 0 1 0 3.5 0v-2h3.5V9h-2a1.8 1.8 0 1 0 0 3.5h2v7H9v-2a1.8 1.8 0 1 0-3.5 0v2h-1V9h2a1.8 1.8 0 1 0 0-3.5H5v-1z"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.5a2.5 2.5 0 1 1 3.4 2.3c-.7.3-1 .8-1 1.5v.5M12 16.7v.3"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10-6.5z"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 7h11M9 12h11M9 17h11M4.5 7h.01M4.5 12h.01M4.5 17h.01"/></symbol>
     <symbol id="i-game" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="5"/><path d="M8 10.5v3M6.5 12h3"/><circle cx="15.5" cy="11" r=".6"/><circle cx="17.5" cy="13" r=".6"/></symbol>
   </defs>
 </svg>
@@ -77,9 +89,9 @@
 
     <div class="top-actions">
       <button class="btn btn-ghost" id="btnIntlKey" type="button" hidden title="国际服的资源索引 meta 是加密的，口令会随游戏更新变化；点这里让游戏自己启动一次，自动读出口令"><svg class="ico"><use href="#i-refresh"/></svg>国际服口令</button>
-      <button class="btn btn-ghost" id="btnLaunch" type="button" hidden title="不经过 MuMu 模拟器，直接启动影之诗高清版"><svg class="ico"><use href="#i-game"/></svg>启动游戏</button>
+      <button class="btn btn-ghost" id="btnLaunch" type="button" hidden title="不经过 MuMu 模拟器，直接启动影之诗高清版"><svg class="ico"><use href="#i-play"/></svg>启动游戏</button>
       <button class="btn btn-ghost" id="btnCheck" type="button" title="游戏更新后，检查替换是否仍然有效"><svg class="ico"><use href="#i-refresh"/></svg>检查替换</button>
-      <button class="btn btn-ghost" id="btnLog" type="button"><svg class="ico"><use href="#i-log"/></svg>日志<span class="count" id="logBadge" hidden>0</span></button>
+      <button class="btn btn-ghost" id="btnLog" type="button"><svg class="ico"><use href="#i-list"/></svg>日志<span class="count" id="logBadge" hidden>0</span></button>
       <button class="btn btn-ghost only-phone" id="btnHelp" type="button">使用说明</button>
       <button class="btn btn-ghost only-phone" id="btnDiag" type="button">诊断</button>
       <button class="btn btn-ghost only-phone" id="btnSettings" type="button"><svg class="ico"><use href="#i-gear"/></svg>设置</button>
@@ -89,19 +101,23 @@
   <div class="shell">
   <aside class="side">
     <nav class="tabs" id="tabs" aria-label="功能">
-      <button class="tab on" type="button" data-tab="skin"><svg class="ico"><use href="#i-crown"/></svg><span class="tab-label">主战者换皮</span></button>
-      <button class="tab" type="button" data-tab="art"><svg class="ico"><use href="#i-card"/></svg><span class="tab-label">卡面异画</span><i class="tab-dot" id="dotArt" hidden></i></button>
-      <button class="tab" type="button" data-tab="style"><svg class="ico"><use href="#i-palette"/></svg><span class="tab-label">卡牌风格</span><i class="tab-dot" id="dotStyle" hidden></i></button>
-      <button class="tab" type="button" data-tab="name"><svg class="ico"><use href="#i-save"/></svg><span class="tab-label">卡牌改名</span><i class="tab-dot" id="dotName" hidden></i></button>
-      <button class="tab" type="button" data-tab="avatar"><svg class="ico"><use href="#i-folder"/></svg><span class="tab-label">乐园小人</span></button>
-      <button class="tab" type="button" data-tab="face"><svg class="ico"><use href="#i-swap"/></svg><span class="tab-label">卡面互换</span><i class="tab-dot" id="dotFace" hidden></i></button>
-      <button class="tab" type="button" data-tab="customcard"><svg class="ico"><use href="#i-card"/></svg><span class="tab-label">自定义卡面</span><i class="tab-dot" id="dotCustomCard" hidden></i></button>
-      <button class="tab" type="button" data-tab="home"><svg class="ico"><use href="#i-home"/></svg><span class="tab-label">主页插画</span><i class="tab-dot" id="dotHome" hidden></i></button>
-      <button class="tab" type="button" data-tab="sleeve"><svg class="ico"><use href="#i-card"/></svg><span class="tab-label">卡背</span><i class="tab-dot" id="dotSleeve" hidden></i></button>
-      <button class="tab" type="button" data-tab="mods"><svg class="ico"><use href="#i-folder"/></svg><span class="tab-label">第三方 Mod</span><i class="tab-dot" id="dotMods" hidden></i></button>
-      <button class="tab" type="button" data-tab="classic"><svg class="ico"><use href="#i-c0"/></svg><span class="tab-label">一代主战者</span><i class="tab-dot" id="dotClassic" hidden></i></button>
-      <button class="tab tab-settings" type="button" data-tab="settings"><svg class="ico"><use href="#i-gear"/></svg><span class="tab-label">设置</span></button>
+      <div class="side-sec">主战者</div>
+      <button class="tab on" type="button" data-tab="skin"><svg class="ico"><use href="#i-crown"/></svg><span class="tab-label">主战者换皮</span><b class="tab-n" data-n="skin" hidden></b></button>
+      <button class="tab" type="button" data-tab="classic"><svg class="ico"><use href="#i-history"/></svg><span class="tab-label">一代主战者</span><i class="tab-dot" id="dotClassic" hidden></i><b class="tab-n" data-n="classic" hidden></b></button>
+      <button class="tab" type="button" data-tab="avatar"><svg class="ico"><use href="#i-user"/></svg><span class="tab-label">乐园小人</span><b class="tab-n" data-n="avatar" hidden></b></button>
+      <div class="side-sec">卡牌</div>
+      <button class="tab" type="button" data-tab="art"><svg class="ico"><use href="#i-cardplus"/></svg><span class="tab-label">卡面异画</span><i class="tab-dot" id="dotArt" hidden></i><b class="tab-n" data-n="art" hidden></b></button>
+      <button class="tab" type="button" data-tab="face"><svg class="ico"><use href="#i-swap"/></svg><span class="tab-label">卡面互换</span><i class="tab-dot" id="dotFace" hidden></i><b class="tab-n" data-n="face" hidden></b></button>
+      <button class="tab" type="button" data-tab="customcard"><svg class="ico"><use href="#i-image"/></svg><span class="tab-label">自定义卡面</span><i class="tab-dot" id="dotCustomCard" hidden></i><b class="tab-n" data-n="customcard" hidden></b></button>
+      <button class="tab" type="button" data-tab="style"><svg class="ico"><use href="#i-frame"/></svg><span class="tab-label">卡牌风格</span><i class="tab-dot" id="dotStyle" hidden></i><b class="tab-n" data-n="style" hidden></b></button>
+      <button class="tab" type="button" data-tab="name"><svg class="ico"><use href="#i-pen"/></svg><span class="tab-label">卡牌改名</span><i class="tab-dot" id="dotName" hidden></i><b class="tab-n" data-n="name" hidden></b></button>
+      <button class="tab" type="button" data-tab="sleeve"><svg class="ico"><use href="#i-layers"/></svg><span class="tab-label">卡背</span><i class="tab-dot" id="dotSleeve" hidden></i><b class="tab-n" data-n="sleeve" hidden></b></button>
+      <div class="side-sec">其他</div>
+      <button class="tab" type="button" data-tab="home"><svg class="ico"><use href="#i-home"/></svg><span class="tab-label">主页插画</span><i class="tab-dot" id="dotHome" hidden></i><b class="tab-n" data-n="home" hidden></b></button>
+      <button class="tab" type="button" data-tab="mods"><svg class="ico"><use href="#i-puzzle"/></svg><span class="tab-label">第三方 Mod</span><i class="tab-dot" id="dotMods" hidden></i><b class="tab-n" data-n="mods" hidden></b></button>
+      <button class="tab tab-settings" type="button" data-tab="settings"><svg class="ico"><use href="#i-sliders"/></svg><span class="tab-label">设置</span></button>
     </nav>
+    <button class="side-ver" id="sideVer" type="button" title="检查 GitHub 上有没有新版本"><span class="ver-dot"></span><span id="sideVerText">v—</span></button>
   </aside>
   <div class="content">
   <!-- 手机竖屏：顶部固定显示当前替换方案和「应用」按钮（电脑上不显示） -->
@@ -113,6 +129,9 @@
     <button class="btn btn-gold" id="mbarApply" type="button"><svg class="ico"><use href="#i-bolt"/></svg><span id="mbarApplyText">应用</span></button>
   </div>
 
+  <!-- ================= 主体 ================= -->
+  <main class="main">
+  <div class="banners">
   <div class="banner banner-danger" id="bannerRunning" hidden>
     <svg class="ico"><use href="#i-game"/></svg>
     <span>检测到游戏正在运行（<b id="runningName"></b>）。替换和还原需要先完全退出游戏。</span>
@@ -130,12 +149,40 @@
     <svg class="ico"><use href="#i-warn"/></svg>
     <span id="healthText"></span>
     <button class="btn btn-sm btn-gold" id="bannerApply" type="button">重新替换</button>
+    <button class="icon-btn banner-x" id="bannerHealthX" type="button" aria-label="先不提示" title="这次先不提示"><svg class="ico"><use href="#i-close"/></svg></button>
+  </div>
   </div>
 
-  <!-- ================= 主体 ================= -->
-  <main class="main">
     <!-- ---------- 左：皮肤浏览 ---------- -->
     <section class="browser" aria-label="皮肤列表">
+      <!-- 电脑版（A 版界面）：页面标题 + ①我装备的 → ②换成 + ③替换部位；手机上不显示（手机用右边的确认页） -->
+      <div class="pg-head desk-only">
+        <div class="pg-titles">
+          <h1 class="pg-title">主战者换皮</h1>
+          <p class="pg-sub">把游戏里装备的皮肤，在你的电脑上显示成另一套。对手看到的仍是原皮肤。</p>
+        </div>
+        <button class="btn btn-outline btn-sm" id="btnHelpDesk" type="button"><svg class="ico"><use href="#i-help"/></svg>使用说明</button>
+      </div>
+      <div class="pick-card desk-only" id="pickCard">
+        <div class="pick-row">
+          <button class="pslot" id="pslotA" type="button" data-slot="a">
+            <span class="pslot-av"><img alt="" id="pavA" hidden><svg class="ico"><use href="#i-user"/></svg></span>
+            <span class="pslot-txt"><small id="ptagA">① 我装备的</small><b id="pnameA">点下面的皮肤</b><em id="pmetaA">游戏里正在用的那个</em></span>
+          </button>
+          <svg class="ico pick-arrow"><use href="#i-arrow"/></svg>
+          <button class="pslot" id="pslotB" type="button" data-slot="b">
+            <span class="pslot-av"><img alt="" id="pavB" hidden><svg class="ico"><use href="#i-user"/></svg></span>
+            <span class="pslot-txt"><small id="ptagB">② 换成</small><b id="pnameB">未选择</b><em id="pmetaB">模型、语音、字幕的来源</em></span>
+          </button>
+          <button class="btn btn-white" id="pAdd" type="button" disabled><svg class="ico"><use href="#i-plus"/></svg><span id="pAddText">加入方案</span></button>
+        </div>
+        <div class="pick-parts" id="pParts">
+          <span class="pp-lbl" id="ppLbl">③ 替换部位</span>
+          <div class="pp-chips" id="ppChips"><span class="pp-hint">选好两边的皮肤后，这里列出会替换哪些部位</span></div>
+          <button class="pp-all" id="ppAll" type="button" hidden>全选</button>
+        </div>
+        <div class="pp-note" id="ppNote" hidden></div>
+      </div>
       <div class="browser-head">
         <div class="picking" id="pickingHint">
           <span class="picking-dot"></span>
@@ -145,17 +192,16 @@
           <svg class="ico"><use href="#i-search"/></svg>
           <input id="search" type="search" placeholder="搜索名字 / ID / 声优" autocomplete="off" spellcheck="false">
         </div>
+        <div class="quickbar">
+          <button class="qchip qchip-gold" data-q="deluxe" type="button"><svg class="ico"><use href="#i-crown"/></svg>豪华版</button>
+          <button class="qchip" data-q="voice" type="button"><svg class="ico"><use href="#i-voice"/></svg>有语音</button>
+          <button class="qchip" data-q="evolve" type="button"><svg class="ico"><use href="#i-evo"/></svg>有进化演出</button>
+          <button class="qchip" data-q="evopoint" type="button"><svg class="ico"><use href="#i-orb"/></svg>有进化点插图</button>
+          <span class="result-count" id="resultCount"></span>
+        </div>
       </div>
 
       <nav class="classbar" id="classBar" aria-label="职业筛选"></nav>
-
-      <div class="quickbar">
-        <button class="qchip qchip-gold" data-q="deluxe" type="button"><svg class="ico"><use href="#i-crown"/></svg>豪华版</button>
-        <button class="qchip" data-q="voice" type="button"><svg class="ico"><use href="#i-voice"/></svg>有语音</button>
-        <button class="qchip" data-q="evolve" type="button"><svg class="ico"><use href="#i-evo"/></svg>有进化演出</button>
-        <button class="qchip" data-q="evopoint" type="button"><svg class="ico"><use href="#i-orb"/></svg>有进化点插图</button>
-        <span class="result-count" id="resultCount"></span>
-      </div>
 
       <div class="grid-wrap" id="gridWrap">
         <div class="grid" id="grid" role="listbox" aria-label="皮肤"></div>
@@ -185,7 +231,7 @@
           <div class="set-row">
             <div class="set-text"><b>主题颜色</b><small>选项卡、按钮、开关和「想显示的皮肤」那一侧用这个颜色</small></div>
             <div class="swatches" id="accentSwatches">
-              <label class="swatch swatch-custom" title="自定义颜色"><input type="color" id="accentCustom" value="#8f7dff"><span>自定义</span></label>
+              <label class="swatch swatch-custom" title="自定义颜色"><input type="color" id="accentCustom" value="#e9b949"><span>自定义</span></label>
             </div>
           </div>
           <div class="set-row">
@@ -201,6 +247,27 @@
             <div class="bg-alpha">
               <input type="range" id="bgAlpha" min="0" max="95" step="1" value="60">
               <span id="bgAlphaVal">60%</span>
+            </div>
+          </div>
+          <div class="set-row" id="glassSideRow">
+            <div class="set-text"><b>菜单透明度</b><small>左侧菜单和顶栏透出背景图片：数值越大越透明，0% 就是不透明</small></div>
+            <div class="bg-alpha">
+              <input type="range" data-glass="side" min="0" max="90" step="1" value="40">
+              <span>40%</span>
+            </div>
+          </div>
+          <div class="set-row" id="glassPickRow">
+            <div class="set-text"><b>选择卡透明度</b><small>页面上方「① 我装备的 → ② 换成」那一块</small></div>
+            <div class="bg-alpha">
+              <input type="range" data-glass="pick" min="0" max="90" step="1" value="40">
+              <span>40%</span>
+            </div>
+          </div>
+          <div class="set-row" id="glassRpRow">
+            <div class="set-text"><b>右栏透明度</b><small>右边「替换方案」和「一键替换」那一栏</small></div>
+            <div class="bg-alpha">
+              <input type="range" data-glass="rp" min="0" max="90" step="1" value="40">
+              <span>40%</span>
             </div>
           </div>
         </div>
@@ -351,6 +418,12 @@
         <button class="btn btn-ghost btn-block mmore" id="mMore" type="button"><svg class="ico"><use href="#i-plus"/></svg>再选一组</button>
       </div>
 
+      <!-- 电脑版（A 版界面）：右栏直接列出全部替换方案 -->
+      <div class="rp desk-only" id="rp">
+        <div class="rp-head"><h2>替换方案</h2><span class="rp-badge" id="rpBadge" hidden></span></div>
+        <div class="rp-body" id="rpBody"></div>
+      </div>
+
       <div class="stage-actions">
         <!-- 全部替换方案折叠成这一项，点开在左边放大显示（面板 #pane-plan） -->
         <button class="plan-summary" id="planSummary" type="button" title="点击在左边查看全部替换方案">
@@ -366,14 +439,6 @@
         <div class="ver-row"><span>当前版本</span><button id="verChip" class="ver-chip" type="button" title="检查 GitHub 上有没有新版本"><span class="ver-dot"></span><span id="verText">v—</span></button></div>
       </div>
 
-      <div class="task" id="task" hidden>
-        <div class="task-ring">
-          <svg viewBox="0 0 120 120"><circle class="ring-bg" cx="60" cy="60" r="52"/><circle class="ring-fg" id="ringFg" cx="60" cy="60" r="52"/></svg>
-          <div class="task-pct" id="taskPct">0%</div>
-        </div>
-        <div class="task-label" id="taskLabel">正在替换</div>
-        <div class="task-text" id="taskText"></div>
-      </div>
     </aside>
   </main>
   </div><!-- /content -->
@@ -388,6 +453,28 @@
     </div>
     <div class="loglist" id="logList"></div>
   </section>
+
+  <!-- ================= 替换进度（B2：分步骤的进度弹窗，可以放到后台） ================= -->
+  <div class="task" id="task" hidden>
+    <div class="task-box" role="dialog" aria-modal="true" aria-labelledby="taskLabel">
+      <div class="task-top">
+        <div class="task-ring">
+          <svg viewBox="0 0 120 120"><circle class="ring-bg" cx="60" cy="60" r="52"/><circle class="ring-fg" id="ringFg" cx="60" cy="60" r="52"/></svg>
+          <div class="task-pct" id="taskPct">0%</div>
+        </div>
+        <div class="task-head">
+          <div class="task-label" id="taskLabel">正在替换</div>
+          <div class="task-sub" id="taskSub">替换期间请不要启动游戏。完成后这里会提示你。</div>
+        </div>
+      </div>
+      <ol class="task-steps" id="taskSteps"></ol>
+      <div class="task-text" id="taskText"></div>
+      <div class="task-foot">
+        <button class="linkish" id="taskLog" type="button">查看日志</button>
+        <button class="btn btn-outline btn-sm" id="taskBg" type="button">在后台继续</button>
+      </div>
+    </div>
+  </div>
 
   <!-- ================= 目录对话框 / 首次引导 ================= -->
   <div class="overlay" id="dirOverlay" hidden>
@@ -744,20 +831,38 @@
   <!-- ================= 一代主战者 ================= -->
   <div class="overlay" id="classicOverlay" hidden>
     <div class="dialog dialog-cards dialog-home dialog-classic" role="dialog" aria-modal="true" aria-labelledby="classicTitle">
-      <h2 id="classicTitle">一代（怀旧服）主战者</h2>
-      <p class="dialog-sub">把初代影之诗的主战者放进二代：战斗里的动画模型、匹配和选择界面的立绘、头像，以及对战语音和台词字幕都换成一代的。先在游戏里装备一个你有的皮肤（哪个都行），在这里点「我装备的」、选它，再点「换成」、选一代主战者，点「加入」。进化和超进化统一使用普通皮肤的通用效果；选的是带专属进化演出或专属边框的皮肤时（格子上标「通用进化」），这些专属效果也会换回普通的。<b>要不要一代主战者的边框（战斗边框、进化点框）每一组单独选</b>：选好一代主战者后勾上「带边框」，左边就只列出能放边框的皮肤（自己独占一套专属边框的豪华皮肤；普通皮肤和跟别的皮肤共用边框的放不了，防止串到别的皮肤）；不勾就只换人物，任何皮肤都能放。加入后也可以点每一组后面的「带边框 / 不带边框」切换。只改你电脑上的显示，对手看到的仍是你实际装备的皮肤。改动自动保存，点右边的「一键替换」生效。</p>
+      <div class="pg-head">
+        <div class="pg-titles">
+          <h2 id="classicTitle" class="pg-title">一代主战者</h2>
+          <p class="pg-sub">把二代皮肤换成一代（怀旧服）的主战者，立绘、语音、进化演出一起换。</p>
+        </div>
+        <div class="pg-acts">
+          <span class="pack-chip" id="classicPackChip" hidden><i class="dot ok"></i><span id="classicPackName">数据包</span></span>
+          <button type="button" class="btn btn-outline btn-sm" id="classicImport">导入数据包…</button>
+          <button type="button" class="btn btn-outline btn-sm" id="classicHelpBtn" title="展开 / 收起详细说明"><svg class="ico"><use href="#i-help"/></svg>说明</button>
+        </div>
+      </div>
+      <p class="dialog-sub classic-long" id="classicLong" hidden>把初代影之诗的主战者放进二代：战斗里的动画模型、匹配和选择界面的立绘、头像，以及对战语音和台词字幕都换成一代的。先在游戏里装备一个你有的皮肤（哪个都行），在这里点「我装备的」、选它，再点「换成」、选一代主战者，点「加入」。进化和超进化统一使用普通皮肤的通用效果；选的是带专属进化演出或专属边框的皮肤时（格子上标「通用进化」），这些专属效果也会换回普通的。<b>要不要一代主战者的边框（战斗边框、进化点框）每一组单独选</b>：选好一代主战者后勾上「带边框」，左边就只列出能放边框的皮肤（自己独占一套专属边框的豪华皮肤；普通皮肤和跟别的皮肤共用边框的放不了，防止串到别的皮肤）；不勾就只换人物，任何皮肤都能放。加入后也可以点每一组后面的「带边框 / 不带边框」切换。<b>用一代还是二代的进化动画也每一组单独选</b>：默认「二代进化动画」，进化时放大的卡牌照二代原样放在中间；需要的话点一下换成「一代进化动画」，像一代那样把卡牌放到左上角、不挡住主战者的脸（国际服不支持，始终是二代的）。只改你电脑上的显示，对手看到的仍是你实际装备的皮肤。改动自动保存，点右边的「一键替换」生效。</p>
       <div class="notice-warn" role="note"><svg class="ico"><use href="#i-warn"/></svg><span>赛马娘主战者的移植工作量较大，目前仍在优化中，暂时不能选择。</span></div>
       <div class="classic-pack" id="classicPack">
         <span id="classicPackText">还没有导入一代主战者数据包</span>
-        <button type="button" class="btn btn-violet btn-sm" id="classicImport">导入数据包…</button>
       </div>
       <div id="classicBody" hidden>
-        <div class="home-pick">
-          <button type="button" class="home-slot" id="classicSlotA" data-slot="a"><small>我装备的（二代皮肤）</small><b>点下面的皮肤</b></button>
-          <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
-          <button type="button" class="home-slot" id="classicSlotB" data-slot="b"><small>换成（一代主战者）</small><b>点下面的主战者</b></button>
-          <label class="sleeve-anim-only classic-frame-opt" id="classicWantFrameWrap" hidden title="勾上：战斗边框、进化点框一起换成这位一代主战者的边框。一代边框只能放进「独占专属边框」的豪华皮肤，勾上后左边只列出能放的皮肤。不勾：只换人物，边框保持二代原样"><input type="checkbox" id="classicWantFrame"> <span id="classicWantFrameText">带边框</span></label>
-          <button type="button" class="btn btn-gold btn-sm" id="classicAdd" disabled>加入</button>
+        <div class="pick-card classic-pick">
+          <div class="home-pick pick-row">
+            <button type="button" class="home-slot pslot" id="classicSlotA" data-slot="a">
+              <span class="pslot-av"><img alt="" class="cav" hidden><svg class="ico"><use href="#i-user"/></svg></span>
+              <span class="pslot-txt"><small>① 我装备的（二代皮肤）</small><b>点下面的皮肤</b><em class="cmeta"></em></span>
+            </button>
+            <svg class="ico home-arrow pick-arrow"><use href="#i-arrow"/></svg>
+            <button type="button" class="home-slot pslot" id="classicSlotB" data-slot="b">
+              <span class="pslot-av"><img alt="" class="cav" hidden><svg class="ico"><use href="#i-user"/></svg></span>
+              <span class="pslot-txt"><small>② 换成（一代）</small><b>点下面的主战者</b><em class="cmeta"></em></span>
+            </button>
+            <label class="frame-switch classic-frame-opt" id="classicWantFrameWrap" hidden title="打开：战斗边框、进化点框一起换成这位一代主战者的边框。一代边框只能放进「独占专属边框」的豪华皮肤，打开后下面只列出能放的皮肤。关掉：只换人物，边框保持二代原样"><input type="checkbox" id="classicWantFrame"><span class="switch-track"><span class="switch-thumb"></span></span><span id="classicWantFrameText">带边框</span></label>
+            <button type="button" class="btn btn-white" id="classicAdd" disabled><svg class="ico"><use href="#i-plus"/></svg>加入方案</button>
+          </div>
+          <div class="pp-note classic-note" id="classicNote" hidden></div>
         </div>
         <div class="home-pairs" id="classicPairs"></div>
         <div class="card-tools">
@@ -830,7 +935,15 @@
   <div class="overlay" id="helpOverlay" hidden>
     <div class="dialog dialog-help" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
       <h2 id="helpTitle">使用说明</h2>
-      <ol class="help-list">
+      <ol class="help-list help-desk">
+        <li><b>准备</b>：游戏要登录过、资源下载完。顶部显示「游戏目录已就绪」就可以开始；不对的话点「更换」重新选目录。</li>
+        <li><b>换皮肤</b>（「主战者换皮」）：① 点上面的「我装备的」，再在下面点你游戏里正在用的皮肤 → ② 点想显示成的皮肤 → ③ 在「替换部位」里取消不想换的部分，点「加入方案」。可以加很多组。</li>
+        <li><b>其它功能</b>：一代主战者、卡面异画、卡牌风格、卡背等在左边菜单里设置，改动会自动保存，右边「替换方案」里能看到全部改动和是否已生效。</li>
+        <li><b>应用</b>：先<b>完全退出游戏</b>，再点右下角的「一键替换」，等进度走完再打开游戏。只想改几项可以点「只替换选中的」，更快。</li>
+        <li><b>还原</b>：点右下角的「全部还原」，所有改过的文件都会原样恢复。</li>
+        <li><b>游戏更新后</b>：更新可能把替换覆盖掉，顶部会出现提示，点「重新替换」即可；也可以点「检查替换」手动检查。</li>
+      </ol>
+      <ol class="help-list help-phone">
         <li><b>准备</b>：游戏要登录过、资源下载完。工具靠 Shizuku 读写游戏文件，手机重启后要先打开 Shizuku 重新启动它。</li>
         <li><b>换皮肤</b>（「主战者换皮」）：① 点选你拥有的皮肤（游戏里装备的那个）→ ② 点选想显示成的皮肤 → ③ 在确认页看这一组会替换哪些部分，点「加入替换方案」。点「再选一组」可以继续加。</li>
         <li><b>其它功能</b>：卡面异画、卡牌风格、卡面互换、主页插画在各自的选项卡里设置，改动会自动保存。120 帧、自动重新扫描、主题、背景图片和配置方案在「设置」里。</li>
@@ -839,7 +952,7 @@
         <li><b>游戏更新后</b>：更新可能把替换覆盖掉，打开工具点「检查替换」，需要的话再点「应用」。</li>
         <li><b>120 帧</b>：在「设置」里打开「120 帧」开关后重新打开游戏，在游戏设置里把帧率选成 120（屏幕要支持 120Hz）。</li>
       </ol>
-      <p class="help-note">只改你手机上的显示，对手看到的仍是你实际拥有的皮肤。第一次用建议先换一组主页插画试试。非官方工具，使用风险自负。</p>
+      <p class="help-note">只改你自己这台设备上的显示，对手看到的仍是你实际拥有的皮肤。第一次用建议先换一组主页插画试试。非官方工具，使用风险自负。</p>
       <div class="dialog-actions"><button class="btn btn-gold" id="helpClose" type="button">知道了</button></div>
     </div>
   </div>

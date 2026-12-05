@@ -570,11 +570,49 @@ def _skip_animation(r):
     return r.varint()                                      # 事件帧数（由调用方处理）
 
 
+def _json_skel(data):
+    """数据是 JSON 骨骼就返回解析结果，否则 None。"""
+    head = bytes(data[:16])
+    if head.startswith(b'\xef\xbb\xbf'):
+        head = head[3:]
+    if not head.lstrip().startswith(b'{'):
+        return None
+    import json
+    try:
+        return json.loads(bytes(data).decode('utf-8-sig'))
+    except Exception:
+        return None
+
+
 def voice_events(data):
     """读出 4.2 二进制骨骼的事件定义和每个动画里的事件关键帧（二代主战者的语音靠这些事件触发：
     动画播到某处发出 1_JP/dx_btl_<ID>_03_1_jpn 这类事件，游戏再播放对应的 Wwise 语音）。
     返回 (defs, per_anim)：defs = [{name, int, float, string, audio, volume, balance}]，
-    per_anim = {动画名: [{time, name, int, float, string, volume?, balance?}]}。"""
+    per_anim = {动画名: [{time, name, int, float, string, volume?, balance?}]}。
+    也认 JSON 骨骼（二代里唯一的例外：阿尼亚 1406 的模型存成 .json）。"""
+    js = _json_skel(data)
+    if js is not None:
+        defs, per = [], {}
+        for n, d in (js.get('events') or {}).items():
+            x = {'name': n, 'int': d.get('int', 0), 'float': d.get('float', 0.0), 'string': d.get('string'), 'audio': d.get('audio')}
+            if x['audio'] is not None:
+                x['volume'], x['balance'] = d.get('volume', 1.0), d.get('balance', 0.0)
+            defs.append(x)
+        dd = {d['name']: d for d in defs}
+        for an, a in (js.get('animations') or {}).items():
+            keys = []
+            for e in a.get('events') or []:
+                d = dd.get(e.get('name'))
+                if not d:
+                    continue
+                k = {'time': float(e.get('time', 0)), 'name': d['name'], 'int': e.get('int', d['int']),
+                     'float': e.get('float', d['float']), 'string': e.get('string', d['string'])}
+                if d['audio'] is not None:
+                    k['volume'], k['balance'] = e.get('volume', d['volume']), e.get('balance', d['balance'])
+                keys.append(k)
+            if keys:
+                per[an] = keys
+        return defs, per
     sk = Skel(data)
     b = sk.data
 
