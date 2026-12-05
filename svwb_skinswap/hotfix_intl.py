@@ -251,11 +251,15 @@ def _find_cave(raw, pe):
     return _find_caves(raw, pe, 1)[0]
 
 
-def _looks_like_cave(raw, off):
+def _looks_like_cave(raw, off, legacy=None):
+    """③ 的跳板。legacy=None 两种都认；True 只认旧写法（mov ebx,eax，跳回 +12，会跳过卡号为 0 的检查）；
+    False 只认新写法（mov ecx,eax，跳回 +6）。"""
+    mid = raw[off + 10:off + 12]
+    ok_mid = {None: (b'\x8b\xd8', b'\x8b\xc8'), True: (b'\x8b\xd8',), False: (b'\x8b\xc8',)}[legacy]
     return (raw[off:off + 1] == b'\x53' and
             raw[off + 1:off + 2] == b'\xe8' and
             raw[off + 6:off + 10] == b'\x48\x83\xec\x20' and
-            raw[off + 10:off + 12] == b'\x8b\xd8' and
+            mid in ok_mid and
             raw[off + 12:off + 13] == b'\xe9')
 
 
@@ -284,14 +288,27 @@ def _patch_cave(cave_rva, cardid_rva, resume_rva):
         push rbx                        ; 等价于原函数的 prologue
         call ConvertStarterToCardIdInt  ; 普通卡 ID -> 异画卡 ID（查不到原样返回）
         sub rsp, 0x20                   ; 等价于原函数的 prologue
-        mov ebx, eax                    ; 后面 FindByCardId 用的是 ebx
-        jmp  原函数体                    ; 跳过原来的 prologue 和 id==0 的检查
+        mov ecx, eax                    ; 换过的 ID 放回参数寄存器
+        jmp  原函数 +6                   ; 从 mov ebx,ecx 接着跑：原版「卡号为 0 直接返回 false」的检查照常执行
+    2026-12-04 之前跳的是 +12（mov ebx,eax 后直接查表），把卡号为 0 的检查跳过了：对战里对手的暗牌卡号是 0，
+    FindByCardId(0) 抛 KeyNotFoundException，一匹配到人就报错退回主页。
     """
     return (b'\x53' +
             b'\xe8' + struct.pack('<i', cardid_rva - (cave_rva + 1 + 5)) +
             b'\x48\x83\xec\x20' +
-            b'\x8b\xd8' +
+            b'\x8b\xc8' +
             b'\xe9' + struct.pack('<i', resume_rva - (cave_rva + 12 + 5)))
+
+
+def _legacy_entry(new_entry):
+    """旧写法的入口补丁：jmp + 两个 nop（把第 7 个字节 mov ebx,ecx 的 8b 也盖掉了）。"""
+    return new_entry[:5] + b'\x90\x90'
+
+
+def _legacy_cave(new_cave):
+    """旧写法的跳板：mov ebx,eax，跳回 +12（比新写法的 +6 远 6 个字节）。"""
+    rel = struct.unpack_from('<i', new_cave, 13)[0] + 6
+    return new_cave[:10] + b'\x8b\xd8' + b'\xe9' + struct.pack('<i', rel)
 
 
 def _jmp8(src_rva, dst_rva):
@@ -319,13 +336,14 @@ def _patch_home_cave2(cave_rva, back_rva):
 
 
 # ---------------------------------------------------------------- 补丁点
-def _add(pts, raw, name, off, orig, new):
+def _add(pts, raw, name, off, orig, new, legacy=None):
+    """legacy：本工具旧版写过的字节（当成「还没打新补丁」，重新打时直接覆盖）。"""
     if off < 0 or len(raw) < off + len(new):
         raise HotfixError('「%s」的补丁点超出文件范围（游戏文件可能不完整）' % name)
     cur = raw[off:off + len(new)]
-    if cur != orig and cur != new:
+    if cur != orig and cur != new and cur != legacy:
         raise HotfixError('「%s」的字节特征对不上（游戏可能更新了）' % name)
-    pts.append({'name': name, 'off': off, 'orig': orig, 'new': new})
+    pts.append({'name': name, 'off': off, 'orig': orig, 'new': new, 'legacy': legacy})
 
 
 def _points(raw):
@@ -361,7 +379,7 @@ def _card_points(raw, pe):
     cardid_rva = pe.rva(cardid_off)
     fullart_rva = pe.rva(fullart_off)
     premium_rva = pe.rva(premium_off)
-    resume_rva = premium_rva + 12       # 跳回原函数体：xor ecx,ecx; call MasterData.get_Instance
+    resume_rva = premium_rva + 6        # 跳回原函数的 mov ebx,ecx（后面是卡号为 0 的检查）
 
     # ③ 的跳板：已经打过补丁就从入口 jmp 的目标找；没打过就在代码里找 int3 空洞
     if raw[premium_off:premium_off + 1] == b'\xe9':
@@ -380,12 +398,13 @@ def _card_points(raw, pe):
     # ② 两处 IsStarterCard 守卫改成「永远走映射」
     _add(pts, raw, '普通卡动画②-a', site_a_off, b'\x75\x29', b'\xeb\x29')
     _add(pts, raw, '普通卡动画②-b', site_b_off, b'\x74\x24', b'\x90\x90')
-    # ③ 函数入口改成 jmp 代码洞穴
+    # ③ 函数入口改成 jmp 代码洞穴（只盖前 6 个字节：jmp + nop，第 7 个字节 mov ebx,ecx 保持原样，跳板会跳回这里）
+    entry = _jmp_from(premium_rva, cave_rva)[:6] + b'\x8b'
     _add(pts, raw, '高级异画判断③', premium_off,
-         b'\x40\x53\x48\x83\xec\x20\x8b', _jmp_from(premium_rva, cave_rva))
+         b'\x40\x53\x48\x83\xec\x20\x8b', entry, _legacy_entry(entry))
     # ③ 跳板
-    _add(pts, raw, '高级异画判断③跳板', cave_off, b'\xcc' * CAVE_FILL,
-         _patch_cave(cave_rva, cardid_rva, resume_rva))
+    cave = _patch_cave(cave_rva, cardid_rva, resume_rva)
+    _add(pts, raw, '高级异画判断③跳板', cave_off, b'\xcc' * CAVE_FILL, cave, _legacy_cave(cave))
     return pts
 
 
@@ -452,7 +471,7 @@ def _group_state(raw, pts):
         cur = raw[pt['off']:pt['off'] + len(pt['new'])]
         if cur == pt['new']:
             done = True
-        elif cur == pt['orig']:
+        elif cur == pt['orig'] or (pt.get('legacy') and cur == pt['legacy']):
             done = False
         else:
             return 'unknown', '「%s」现在的字节对不上（游戏可能更新了）' % pt['name'], out
@@ -535,10 +554,68 @@ def apply(data_dir, card=True, home=False, frame_gold=False, foil_scenes=()):
     return rec, bad, []
 
 
+def _upgrade_rec(rec):
+    """旧记录里 ③ 的 new 是旧写法；如果文件已经被原地升级成新写法（upgrade），按新写法的字节还原。"""
+    out = {}
+    for p, items in (rec or {}).items():
+        try:
+            raw = gamefs.FS.read(p)
+        except OSError:
+            out[p] = items
+            continue
+        fixed = []
+        for r in items if isinstance(items, list) else [items]:
+            r = dict(r) if isinstance(r, dict) else r
+            if isinstance(r, dict) and 'off' in r:
+                new = bytes.fromhex(r['new'])
+                cur = raw[r['off']:r['off'] + len(new)]
+                if cur != new:
+                    if len(new) == 7 and new[0] == 0xE9 and new[5:] == b'\x90\x90' and cur == new[:6] + b'\x8b':
+                        r['new'] = cur.hex()
+                    elif len(new) == CAVE_FILL and _looks_like_cave(new, 0, legacy=True):
+                        up = new[:10] + b'\x8b\xc8\xe9' + struct.pack('<i', struct.unpack_from('<i', new, 13)[0] - 6)
+                        if cur == up:
+                            r['new'] = cur.hex()
+            fixed.append(r)
+        out[p] = fixed
+    return out
+
+
+def upgrade(data_dir):
+    """把旧版工具打的 ③（跳过了卡号为 0 的检查，对战里一匹配到人就报错退回主页）原地改成新写法。
+    只改两处：入口第 7 个字节 90 -> 8b；跳板 mov ebx,eax -> mov ecx,eax、跳回地址 +12 -> +6。返回改过的文件。"""
+    done = []
+    if _game_running(data_dir):
+        return done
+    for p in copies(data_dir):
+        try:
+            raw = gamefs.FS.read(p)
+            pe = _Pe(raw)
+            off = _locate_premium(raw)
+        except (OSError, HotfixError):
+            continue
+        if raw[off:off + 1] != b'\xe9' or raw[off + 5:off + 7] != b'\x90\x90':
+            continue
+        cave_rva = pe.rva(off) + 5 + struct.unpack_from('<i', raw, off + 1)[0]
+        try:
+            cave_off = pe.off(cave_rva)
+        except HotfixError:
+            continue
+        if not _looks_like_cave(raw, cave_off, legacy=True):
+            continue
+        rel = struct.unpack_from('<i', raw, cave_off + 13)[0]
+        if cave_rva + 17 + rel != pe.rva(off) + 12:
+            continue
+        _write_at(p, [(off + 6, b'\x8b'),
+                      (cave_off + 10, b'\x8b\xc8\xe9' + struct.pack('<i', rel - 6))])
+        done.append(p)
+    return done
+
+
 def revert(rec):
-    """按记录还原（和 hotfix.revert 一样）。"""
+    """按记录还原（和 hotfix.revert 一样；旧记录对上原地升级过的字节也能还原）。"""
     from .hotfix import revert as _revert
-    return _revert(rec)
+    return _revert(_upgrade_rec(rec))
 
 
 def version(data_dir):

@@ -222,6 +222,8 @@ def start(data_dir):
         raise RuntimeError('Shizuku 文件服务没有启动')
     import svfs
     svfs.install()
+    import svwebp
+    webp_fallback = svwebp.install()     # Pillow 读不了 WebP 时交给安卓系统解码（一代数据包、赛马娘数据都是 WebP）
     from svwb_skinswap import core, fps, server
     os.makedirs(data_dir, exist_ok=True)
     _patch(server, core, fps, data_dir)
@@ -237,6 +239,15 @@ def start(data_dir):
     server.Handler.web_dir = _phone_web(os.path.join(server.resource_dir(), 'web'), data_dir)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     backend.log(f'{server.APP_NAME} 手机版已启动（工具核心 v{server.VERSION}）', 'info')
+    # 环境自检（2026-12-05 加）：日志里有这一行就说明是修好 numpy / WebP 之后的 App
+    try:
+        import numpy
+        numpy.zeros(4).sum()
+        np_msg, np_ok = 'numpy 正常', True
+    except Exception as ex:
+        np_msg, np_ok = 'numpy 加载失败：' + (str(ex).strip().splitlines() or ['?'])[-1][:160], False
+    backend.log(f'手机环境自检：{np_msg}；WebP 图片：{"用安卓系统解码" if webp_fallback else "Pillow 自带支持"}',
+                'info' if np_ok else 'error')
     try:
         dirs = scan_game_dirs()
         if dirs:

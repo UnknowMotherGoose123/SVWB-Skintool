@@ -647,6 +647,9 @@ img { user-select: none; -webkit-user-drag: none; }
 .face-tile .face-mark.is-src { color: var(--text2); }
 .face-tile.is-a .face-mark, .face-tile.is-b .face-mark { display: none; }
 .home-pair .face-vo { width: auto; padding: 0 6px; font-size: 11px; }
+.home-pair .pair-frame { width: auto; padding: 0 6px; font-size: 11px; color: var(--text3); }
+.home-pair .pair-frame.on { color: var(--gold-text); background: rgba(233, 185, 73, .18); }
+.home-pair .pair-frame:hover { background: rgba(233, 185, 73, .3); color: var(--gold-text); }
 .home-pair .face-vo.off { color: var(--text3); text-decoration: line-through; }
 .face-opts label.is-off { opacity: .4; cursor: not-allowed; }
 .face-tile .face-hp { position: absolute; top: 4px; right: 4px; padding: 1px 6px; border-radius: 6px; font-size: 11px; font-weight: 700; color: #2a1a00; background: linear-gradient(180deg, var(--gold-hi), var(--gold)); }
@@ -1038,3 +1041,8 @@ img { user-select: none; -webkit-user-drag: none; }
 .avatar-parts summary { cursor: pointer; opacity: .8; margin-bottom: 6px; }
 .face-mark.frame-ok { background: rgba(212, 168, 74, .92); color: #2a1c05; }
 .warn-text { color: var(--warn, #d08a1e); font-size: 12px; }
+
+/* 黄色提醒框（一代主战者：赛马娘仍在优化） */
+.notice-warn { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 12px; padding: 9px 12px; border-radius: 8px;
+  background: rgba(255, 182, 72, .12); border: 1px solid rgba(255, 182, 72, .45); color: var(--warn); font-size: 13px; line-height: 1.5; }
+.notice-warn .ico { flex: none; width: 16px; height: 16px; margin-top: 2px; }

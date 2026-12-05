@@ -569,6 +569,14 @@ def rewrite_bundle(data: bytes, b, a, cab_map, keep_voice=False) -> bytes:
                             new_script = fitted
                     except Exception:
                         pass
+                    # 来源是只在剧情/地城出现的主战者时，骨骼里缺玩家进化、表情、结算用的动作，
+                    # 游戏找不到动作时模型直接消失 → 用最接近的已有动作补上同名动作
+                    try:
+                        filled, _added = spine.add_missing_animations(new_script)
+                        if filled is not None:
+                            new_script = filled
+                    except Exception:
+                        pass
                 if new_script != script:
                     obj.set_raw_data(_join_textasset(name, new_script, rest))
     raw = f.save(packer='none')
@@ -651,7 +659,7 @@ BACKUP_DIRNAME = 'backup'
 from .usm import Cancelled, _check  # noqa: E402,F401  后台预计算的取消信号
 
 
-FIT_CACHE_VER = 'fit-2026.12.02-1'      # 处理算法有变化时改这里，让旧缓存失效
+FIT_CACHE_VER = 'fit-2026.12.04-1'      # 处理算法有变化时改这里，让旧缓存失效（12-04：战斗模型补齐缺少的动作）
 FIT_CACHE_LIMIT = 3 * 1024 ** 3          # 结果缓存最多占 3GB，超出删最久没用的
 
 
@@ -722,6 +730,25 @@ MIRROR = None
 MIRROR_STATE = 'state.json'
 
 
+def _level_log(log):
+    """核心模块里有的日志带级别（log(文字, 'warn')），调用方传进来的回调有的只收一个参数
+    （2026-12-04：乐园小人的配色提醒带了 'warn'，界面那边的回调只收文字，整个一键替换报 TypeError 中断）。
+    包一层：回调收得下级别就传，收不下就只传文字。"""
+    import inspect
+    try:
+        sig = inspect.signature(log)
+        two = any(p.kind == p.VAR_POSITIONAL for p in sig.parameters.values()) or len(
+            [p for p in sig.parameters.values() if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]) >= 2
+    except (TypeError, ValueError):
+        two = True
+
+    def out(text, level=None):
+        if level is not None and two and log is not print:
+            return log(text, level)
+        return log(text)
+    return out
+
+
 class SkinSwapper:
     def __init__(self, game_dir, state_dir, log=print):
         self.persist = find_persistent(game_dir)
@@ -730,7 +757,7 @@ class SkinSwapper:
         self.data_dir = os.path.dirname(self.persist)     # …_Data（热更新代码在它下面的 StreamingAssets）
         self.meta = os.path.join(self.persist, 'meta')
         self.dat = os.path.join(self.persist, 'dat')
-        self.log = log
+        self.log = _level_log(log)
         self.state_dir = state_dir
         os.makedirs(state_dir, exist_ok=True)
         key = hashlib.md5(self.persist.lower().encode()).hexdigest()[:12]
@@ -760,6 +787,9 @@ class SkinSwapper:
         self.classic_pack = None                # 一代主战者数据包（classic.Pack），由界面后端设置
         self.sleeve1 = None                     # 一代卡背数据包（sleeve1.SleevePack），由界面后端设置
         self.classic = []                       # 一代主战者：[[目标皮肤 ID, 一代主战者 ID]]，见 _classic_files
+        self.classic_frames = True              # 一代主战者要不要连边框一起换（2026-12-04 用户要开关）
+        # 每一组单独选：这些目标皮肤上的一代主战者不要边框（2026-12-04 用户：有边框的一代主战者可以选要不要边框）
+        self.classic_noframe = set()
         self.last_stats = {}
         self.mirror_dir = MIRROR(self.persist, key) if MIRROR else None
         self.state = self._load_state()
@@ -1422,7 +1452,7 @@ class SkinSwapper:
                 os.remove(bp)
             self._mirror_drop(h)
         if self.state.get('hotfix'):
-            reverted += hotfix.revert(self.state['hotfix'])
+            reverted += self._code_patch().revert(self.state['hotfix'])
         try:
             # 旧版（v2.3.4）先打异画补丁、后开 120 帧时，还原会把判断高级异画的入口弄坏（游戏打开牌组/手牌卡死），
             # 没有记录也查一遍所有代码副本，坏了就指回原版
@@ -1763,6 +1793,8 @@ class SkinSwapper:
                           'avatar': [list(x) for x in (self.avatar or [])]
                           if MASTER_NAME in {v['name'] for v in written.values()} else [],
                           'classic': [list(x) for x in classic_done],
+                          'classic_frames': bool(self.classic_frames),
+                          'classic_noframe': self.classic_noframe_effective(classic_done),
                           'custom_cards': norm_custom_cards(
                               getattr(self, '_eff_custom_cards', None) if only is not None else self.custom_cards),
                           # 部分替换时没重做的一代主战者还是旧生成方式做的，版本号沿用之前的
@@ -2310,7 +2342,7 @@ class SkinSwapper:
         2026-12-03 以前给普通皮肤借用别的皮肤的边框槽位，游戏还拿这个 ID 拼入场立绘的资源名，
         同一个槽位被几个主战者共用时立绘会串（用户反馈「被串到别的主战者了」），所以不再借。
         2026-12-04 用户：「工具内置了一代主战者的边框文件，把它加入一代主战者的替换里面」。"""
-        if not classic._classic_frames_zip():
+        if not self.classic_frames or not classic._classic_frames_zip():
             return {}
         pairs = self._classic_pairs(skip_targets)
         if not pairs:
@@ -2326,7 +2358,22 @@ class SkinSwapper:
                 x, y, parts = str(item[0]), str(item[1]), item[2]
             if x != y and (parts is None or any(wants(parts, k) for k in FRAME_PARTS + ('evolve',))):
                 borrowed.add(y)
-        return {a: str(a) for a, _cid in pairs if str(a) in ok_targets and str(a) not in borrowed}
+        return {a: str(a) for a, _cid in pairs if str(a) in ok_targets and str(a) not in borrowed
+                and str(a) not in self.classic_noframe}
+
+    def applied_noframe(self):
+        """已经替换进游戏的「不要边框」的目标皮肤。旧版状态只有全局开关 classic_frames：关着就是当时各组都不要。"""
+        st = self.state
+        if 'classic_noframe' in st:
+            return sorted(str(x) for x in st.get('classic_noframe') or [])
+        if st.get('classic_frames', True) is False:
+            return sorted({str(x[0]) for x in st.get('classic') or []})
+        return []
+
+    def classic_noframe_effective(self, pairs=None):
+        """方案里选了「不要边框」的目标皮肤（排好序，只算方案里有的），存进状态、判断要不要重新替换用。"""
+        pairs = self.classic if pairs is None else pairs
+        return sorted({str(x[0]) for x in (pairs or []) if str(x[0]) in self.classic_noframe})
 
     def classic_frame_targets(self, rows=None):
         """能挂一代重绘边框的二代皮肤：有专属边框（SkinType 1/2）、边框 ID 就是自己（BaseSkinId 为 0 或等于自己）、
@@ -3338,7 +3385,9 @@ class SkinSwapper:
 
     def card_face_list(self):
         """可以互换卡面的卡：{cards: [{id, name, cls, tex, evo, token, voice, also, downloaded}], classes: {职业: 名字}}。
-        只列普通卡和衍生卡（1/9 开头、FoilType 0、有自己的贴图）；共用同一张贴图的卡（激奏版等）并成一条。"""
+        只列普通卡、衍生卡和剧情/活动专用卡（1/9/8 开头、FoilType 0、有自己的贴图）；共用同一张贴图的卡（激奏版等）并成一条。
+        2026-12-04 用户：「还有一些卡是衍生卡，比如证据、骑士、妖精，把这些卡也加入可选项」——9 开头的衍生卡原来就有
+        （默认被「含衍生卡」筛掉），8 开头的剧情/活动卡（烈绝的试炼、理外之“黑”、各种特殊纹章，86 张）原来漏了。"""
         rows = self._rows()
         mm = self._master(rows)
         if not mm:
@@ -3351,9 +3400,9 @@ class SkinSwapper:
         if classes.get('5', '').startswith('职业'):
             classes['5'] = '夜魔'
         seen, out = {}, []
-        for cid in sorted(cm):
+        for cid in sorted(cm, key=lambda c: (str(c)[0] == '8', c)):   # 8 开头的排最后：和 1/9 开头的共用贴图时主条目不变
             r = cm[cid]
-            if r[5] != 0 or str(cid)[0] not in '19' or r[6] != cid:
+            if r[5] != 0 or str(cid)[0] not in '189' or r[6] != cid:
                 continue
             res = crm.get(r[2])
             tex = res[1] if res else None
@@ -3368,7 +3417,7 @@ class SkinSwapper:
             hp = cm.get(r[8])
             e = {'id': cid, 'name': name, 'cls': b[2] if b else 0, 'tex': tex, 'evo': self._has_evo(rows, tex),
                  'hp': hp[0] if hp and hp[5] == 2 else 0,
-                 'token': str(cid)[0] == '9', 'voice': bool(res[38]), 'also': [],
+                 'token': str(cid)[0] in '89', 'voice': bool(res[38]), 'also': [],
                  'downloaded': self._file_ok(rows[self.TEX_PREFIX + str(tex)])}
             seen[tex] = e
             out.append(e)
@@ -3774,6 +3823,8 @@ class SkinSwapper:
         if (any(sleeve1.is_classic(b) for _a, b, _p in have) and self.state.get('sleeve1_algo') != sleeve1.VER):
             # 一代卡背的处理方式更新了（2026-12-02：动态卡背载体贴图丢透明通道出黑斑，修好后要重新生成）
             return True, '工具更新了一代卡背的生成方式（修复动态卡背的黑斑和点卡背时游戏崩溃），需要重新替换一次'
+        if self.state.get('classic') and self.applied_noframe() != self.classic_noframe_effective(self.state.get('classic')):
+            return True, '一代主战者「带不带边框」的选择有变化'
         if self.state.get('classic') and self.state.get('classic_algo') != classic.ALGO_VER:
             # 一代主战者的生成方式更新了（2026-12-01：换了新版工具后自动检查仍说「替换仍然有效」，游戏里还是旧效果）
             return True, '工具更新了一代主战者的生成方式（赛马娘进化、待机动画等），需要重新替换一次'

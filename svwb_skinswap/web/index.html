@@ -606,7 +606,7 @@
       <div class="card-tools">
         <input id="faceSearch" type="text" placeholder="搜索卡名" spellcheck="false">
         <select id="faceClass" class="face-class"><option value="">全部职业</option></select>
-        <label class="style-only"><input type="checkbox" id="faceToken">含衍生卡</label>
+        <label class="style-only" title="衍生卡（骑士、妖精、物证等）和剧情/活动专用卡（特殊纹章、试炼卡等）"><input type="checkbox" id="faceToken" checked>含衍生卡</label>
         <span class="card-count" id="faceCount"></span>
       </div>
       <div class="home-grid face-grid" id="faceGrid"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌…</div></div>
@@ -675,7 +675,7 @@
         <input id="ccSearch" type="text" placeholder="搜索卡名 / 编号" spellcheck="false">
         <select id="ccClass" class="face-class"><option value="">全部职业</option></select>
         <label class="style-only"><input type="checkbox" id="ccOnlySet">只看已自定义</label>
-        <label class="style-only"><input type="checkbox" id="ccToken">含衍生卡</label>
+        <label class="style-only" title="衍生卡（骑士、妖精、物证等）和剧情/活动专用卡（特殊纹章、试炼卡等）"><input type="checkbox" id="ccToken" checked>含衍生卡</label>
         <span class="card-count" id="ccCount"></span>
       </div>
       <div class="home-grid face-grid" id="ccGrid"><div class="detected-loading"><div class="spinner"></div>正在读取卡牌…</div></div>
@@ -745,7 +745,8 @@
   <div class="overlay" id="classicOverlay" hidden>
     <div class="dialog dialog-cards dialog-home dialog-classic" role="dialog" aria-modal="true" aria-labelledby="classicTitle">
       <h2 id="classicTitle">一代（怀旧服）主战者</h2>
-      <p class="dialog-sub">把初代影之诗的主战者放进二代：战斗里的动画模型、匹配和选择界面的立绘、头像，以及对战语音和台词字幕都换成一代的。先在游戏里装备一个你有的皮肤（哪个都行），在这里点「我装备的」、选它，再点「换成」、选一代主战者，点「加入」。进化和超进化统一使用普通皮肤的通用效果；选的是带专属进化演出或专属边框的皮肤时（格子上标「通用进化」），这些专属效果也会换回普通的。<b>想要一代主战者的边框（战斗边框、进化点框），要放到格子上标「可带边框」的豪华皮肤上</b>：只有自己独占一套专属边框的皮肤能换，普通皮肤和跟别的皮肤共用边框的不会显示一代边框（防止串到别的皮肤）。只改你电脑上的显示，对手看到的仍是你实际装备的皮肤。改动自动保存，点右边的「一键替换」生效。</p>
+      <p class="dialog-sub">把初代影之诗的主战者放进二代：战斗里的动画模型、匹配和选择界面的立绘、头像，以及对战语音和台词字幕都换成一代的。先在游戏里装备一个你有的皮肤（哪个都行），在这里点「我装备的」、选它，再点「换成」、选一代主战者，点「加入」。进化和超进化统一使用普通皮肤的通用效果；选的是带专属进化演出或专属边框的皮肤时（格子上标「通用进化」），这些专属效果也会换回普通的。<b>要不要一代主战者的边框（战斗边框、进化点框）每一组单独选</b>：选好一代主战者后勾上「带边框」，左边就只列出能放边框的皮肤（自己独占一套专属边框的豪华皮肤；普通皮肤和跟别的皮肤共用边框的放不了，防止串到别的皮肤）；不勾就只换人物，任何皮肤都能放。加入后也可以点每一组后面的「带边框 / 不带边框」切换。只改你电脑上的显示，对手看到的仍是你实际装备的皮肤。改动自动保存，点右边的「一键替换」生效。</p>
+      <div class="notice-warn" role="note"><svg class="ico"><use href="#i-warn"/></svg><span>赛马娘主战者的移植工作量较大，目前仍在优化中，暂时不能选择。</span></div>
       <div class="classic-pack" id="classicPack">
         <span id="classicPackText">还没有导入一代主战者数据包</span>
         <button type="button" class="btn btn-violet btn-sm" id="classicImport">导入数据包…</button>
@@ -755,13 +756,13 @@
           <button type="button" class="home-slot" id="classicSlotA" data-slot="a"><small>我装备的（二代皮肤）</small><b>点下面的皮肤</b></button>
           <svg class="ico home-arrow"><use href="#i-arrow"/></svg>
           <button type="button" class="home-slot" id="classicSlotB" data-slot="b"><small>换成（一代主战者）</small><b>点下面的主战者</b></button>
+          <label class="sleeve-anim-only classic-frame-opt" id="classicWantFrameWrap" hidden title="勾上：战斗边框、进化点框一起换成这位一代主战者的边框。一代边框只能放进「独占专属边框」的豪华皮肤，勾上后左边只列出能放的皮肤。不勾：只换人物，边框保持二代原样"><input type="checkbox" id="classicWantFrame"> <span id="classicWantFrameText">带边框</span></label>
           <button type="button" class="btn btn-gold btn-sm" id="classicAdd" disabled>加入</button>
         </div>
         <div class="home-pairs" id="classicPairs"></div>
         <div class="card-tools">
           <input id="classicSearch" type="text" placeholder="搜索名字 / 编号" spellcheck="false">
           <select id="classicClass" class="face-class"><option value="">全部职业</option></select>
-          <label class="sleeve-anim-only" id="classicFrameOnlyWrap" title="一代主战者的边框只能放进「独占专属边框」的豪华皮肤：换的是那个皮肤自己的边框，不会串到别的皮肤"><input type="checkbox" id="classicFrameOnly"> 只看可带边框的皮肤</label>
           <span class="card-count" id="classicCount"></span>
         </div>
         <div class="home-grid classic-grid" id="classicGrid"></div>

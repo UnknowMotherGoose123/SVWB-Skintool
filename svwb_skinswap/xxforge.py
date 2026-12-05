@@ -138,7 +138,7 @@ def lanes(n):
 
 
 def _claw_dll():
-    """多线程爪碰撞搜索（native/xxclaw.c 编出来的 DLL）；没有（手机版、非 Windows）返回 None。"""
+    """多线程爪碰撞搜索（native/xxclaw.c 编出来的库：电脑版 xxclaw.dll，手机版 APK 里的 libxxclaw.so）；加载不了返回 None。"""
     global _CLAW
     if _CLAW is not None:
         return _CLAW or None
@@ -151,8 +151,12 @@ def _claw_dll():
         cands = [os.path.join(here, 'native', 'xxclaw.dll')]
         if getattr(sys, '_MEIPASS', None):
             cands.append(os.path.join(sys._MEIPASS, 'svwb_skinswap', 'native', 'xxclaw.dll'))
+        if hasattr(sys, 'getandroidapilevel') or 'ANDROID_ROOT' in os.environ:
+            # 手机版：APK 里的原生库（android/app/src/main/jniLibs/arm64-v8a/libxxclaw.so，xxclaw.c 用 NDK 编的），
+            # 按名字加载即可（2026-12-05 加，原来手机上没有这个组件，特殊长度的语音包只能保留原语音）
+            cands = ['libxxclaw.so']
         for p in cands:
-            if os.path.isfile(p):
+            if p == 'libxxclaw.so' or os.path.isfile(p):
                 d = ctypes.CDLL(p)
                 u64 = ctypes.c_uint64
                 d.xxclaw.argtypes = [u64, u64, u64, u64, u64, ctypes.c_int, ctypes.POINTER(u64), ctypes.POINTER(u64)]

@@ -1622,7 +1622,7 @@ async function openClassic() {
   $('#classicBody').hidden = !pk;
   $('#classicClear').hidden = !pk;
   if (!pk) return;
-  S.classicSel = classicPlan(st).map((p) => ({ target: p.target, source: p.source }));
+  S.classicSel = classicPlan(st).map((p) => ({ target: p.target, source: p.source, frame: p.frame !== false }));
   S.classicPick = S.classicPick || { a: '', b: '', slot: 'a' };
   try {
     const d = await api('/api/classic');
@@ -1648,6 +1648,15 @@ function renderClassic() {
   slotB.classList.toggle('filled', !!pk.b);
   slotB.querySelector('b').textContent = pk.b ? classicName(pk.b) : '点下面的主战者';
   $('#classicAdd').disabled = !pk.a || !pk.b;
+  // 带边框：选了一代主战者才出现；勾上后二代皮肤只列能放一代边框的（独占专属边框的豪华皮肤）
+  const fr = S.classicFrame || new Set();
+  const Lb = pk.b ? (S.classicById || {})[pk.b] : null;
+  $('#classicWantFrameWrap').hidden = !Lb;
+  if (Lb) {
+    $('#classicWantFrame').checked = !!pk.frame;
+    $('#classicWantFrameText').textContent = (Lb.frame === 'own' || Lb.frame === 'group') ? '带专属边框' : '带一代通用边框';
+  }
+  const wantFrame = !!(Lb && pk.frame);
   // 换皮方案里同一个目标：包含主战者模型（或全部替换）→ 一代让出来；只换一部分（比如只换对战立绘用二代原生的开战立绘）→ 一代照常，只让出那几部分
   const planParts = new Map();
   (S.state && S.state.plan || []).forEach((x) => {
@@ -1664,14 +1673,15 @@ function renderClassic() {
     const names = parts.filter((k) => k !== 'subtitle').map((k) => PART_ZH[k] || k).join('、');
     return [`（${names}用换皮方案）`, `「主战者换皮」里给这个皮肤设了${names}，这几部分用那边的来源，其余照常用一代主战者`];
   };
-  $('#classicPairs').innerHTML = S.classicSel.map((p, i) => { const [tag, tip] = note(p.target); return `<span class="home-pair"${tip ? ` title="${esc(tip)}"` : ''}>${esc(wbName(p.target))} → ${esc(classicName(p.source))}${esc(tag)}<button type="button" data-del="${i}" title="移除">×</button></span>`; }).join('');
+  const frTag = (p, i) => fr.has(p.target)
+    ? `<button type="button" class="pair-frame${p.frame ? ' on' : ''}" data-fr="${i}" title="点一下切换：带一代边框 / 不带（边框保持二代原样）。改完点「一键替换」生效">${p.frame ? '带边框' : '不带边框'}</button>`
+    : '';
+  $('#classicPairs').innerHTML = S.classicSel.map((p, i) => { const [tag, tip] = note(p.target); return `<span class="home-pair"${tip ? ` title="${esc(tip)}"` : ''}>${esc(wbName(p.target))} → ${esc(classicName(p.source))}${esc(tag)}${frTag(p, i)}<button type="button" data-del="${i}" title="移除">×</button></span>`; }).join('');
   const q = $('#classicSearch').value.trim();
   const grid = $('#classicGrid');
   if (pk.slot === 'a') {
     const used = new Set(S.classicSel.map((p) => p.target));
-    const fr = S.classicFrame || new Set();
-    const frameOnly = $('#classicFrameOnly').checked;
-    const list = (S.skins || []).filter((s) => S.classicTargets.has(s.id) && (!q || s.name.includes(q) || s.id.includes(q)) && (!frameOnly || fr.has(s.id)));
+    const list = (S.skins || []).filter((s) => S.classicTargets.has(s.id) && (!q || s.name.includes(q) || s.id.includes(q)) && (!wantFrame || fr.has(s.id)));
     grid.classList.remove('classic-sv1');
     const sp = S.classicSpecial || new Set();
     const tip = (id) => fr.has(id) ? '可带一代边框：这个豪华皮肤独占一套专属边框，放一代主战者后战斗边框、进化点框换成一代主战者的边框（进化和超进化用普通皮肤的通用效果）'
@@ -1681,7 +1691,9 @@ function renderClassic() {
     grid.innerHTML = list.length ? list.map((s) => `<button type="button" class="home-tile${pk.a === s.id ? ' is-a' : ''}" data-id="${s.id}" title="${esc(s.name + '：' + tip(s.id))}">
       <img src="/img/thumb/${s.id}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">${used.has(s.id) ? '<i class="face-mark">已选</i>' : mark(s.id)}<span>${esc(s.name)}</span></button>`).join('')
       : '<div class="plan-empty">没有找到皮肤（皮肤的模型要先在游戏里下载）</div>';
-    $('#classicCount').textContent = `可放一代主战者的二代皮肤 ${list.length} 个（可带边框 ${[...fr].filter((x) => S.classicTargets.has(x)).length} 个）· 已选 ${S.classicSel.length} 组`;
+    $('#classicCount').textContent = wantFrame
+      ? `能放一代边框的二代皮肤 ${list.length} 个（已隐藏不能放边框的；不要边框请取消上面的「带边框」）· 已选 ${S.classicSel.length} 组`
+      : `可放一代主战者的二代皮肤 ${list.length} 个（可带边框 ${[...fr].filter((x) => S.classicTargets.has(x)).length} 个）· 已选 ${S.classicSel.length} 组`;
   } else {
     const c = $('#classicClass').value;
     const list = (S.classic || []).filter((L) => (!c || String(L.cls) === c) && (!q || L.name.includes(q) || L.nameJp.includes(q) || L.id.includes(q)));
@@ -2516,19 +2528,35 @@ function bind() {
   });
   $('#classicClear').addEventListener('click', () => { S.classicSel = []; renderClassic(); saveClassic(); });
   $('#classicSearch').addEventListener('input', renderClassic);
-  $('#classicFrameOnly').addEventListener('change', () => { S.classicPick.slot = 'a'; renderClassic(); });
+  $('#classicWantFrame').addEventListener('change', (e) => {
+    const pk = S.classicPick;
+    pk.frame = e.target.checked;
+    const fr = S.classicFrame || new Set();
+    if (pk.frame && pk.a && !fr.has(pk.a)) {
+      toast('info', '一代主战者', `${wbName(pk.a)} 放不了一代边框，请从左边列出的能带边框的皮肤里重选。`);
+      pk.a = '';
+    }
+    if (pk.frame && !pk.a) { pk.slot = 'a'; $('#classicSearch').value = ''; }
+    renderClassic();
+  });
   $('#classicClass').addEventListener('change', () => { S.classicPick.slot = 'b'; renderClassic(); });
   $('#classicSlotA').addEventListener('click', () => { S.classicPick.slot = 'a'; $('#classicSearch').value = ''; renderClassic(); });
   $('#classicSlotB').addEventListener('click', () => { S.classicPick.slot = 'b'; $('#classicSearch').value = ''; renderClassic(); });
   $('#classicAdd').addEventListener('click', () => {
     const { a, b } = S.classicPick;
     if (!a || !b) return;
-    S.classicSel = S.classicSel.filter((p) => p.target !== a).concat([{ target: a, source: b }]);
+    S.classicSel = S.classicSel.filter((p) => p.target !== a).concat([{ target: a, source: b, frame: !!S.classicPick.frame }]);
     S.classicPick = { a: '', b: '', slot: 'a' };
     renderClassic();
     saveClassic();
   });
   $('#classicPairs').addEventListener('click', (e) => {
+    const f = e.target.closest('[data-fr]');
+    if (f) {
+      const p = S.classicSel[Number(f.dataset.fr)];
+      if (p) { p.frame = !p.frame; renderClassic(); saveClassic(); }
+      return;
+    }
     const b = e.target.closest('[data-del]');
     if (!b) return;
     S.classicSel.splice(Number(b.dataset.del), 1);
@@ -2539,8 +2567,14 @@ function bind() {
     const t = e.target.closest('.home-tile');
     if (!t || t.disabled) return;
     const pk = S.classicPick;
-    if (pk.slot === 'a') { pk.a = t.dataset.id; pk.slot = 'b'; $('#classicSearch').value = ''; }
-    else pk.b = t.dataset.id;
+    if (pk.slot === 'a') { pk.a = t.dataset.id; pk.slot = pk.b ? 'a' : 'b'; $('#classicSearch').value = ''; }
+    else {
+      pk.b = t.dataset.id;
+      // 有专属边框的一代主战者默认带边框；左边已选的皮肤放不了边框就默认不带（可以再勾上，会让你重选皮肤）
+      const L = (S.classicById || {})[pk.b];
+      const own = !!L && (L.frame === 'own' || L.frame === 'group');
+      pk.frame = own && (!pk.a || (S.classicFrame || new Set()).has(pk.a));
+    }
     const top = $('#classicGrid').scrollTop;
     renderClassic();
     if (pk.slot === 'b' && !pk.b) $('#classicGrid').scrollTop = 0; else $('#classicGrid').scrollTop = top;

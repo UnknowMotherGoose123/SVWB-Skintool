@@ -20,8 +20,8 @@ android {
         applicationId = "io.github.svtoolbox"
         minSdk = 24
         targetSdk = 36
-        versionCode = 6
-        versionName = "2.3.6"          // 和电脑版工具箱同一个版本号
+        versionCode = 7
+        versionName = "2.3.7"          // 和电脑版工具箱同一个版本号
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -120,6 +120,8 @@ chaquopy {
             install("lz4")
             install("pillow")
             install("numpy")
+            install("chaquopy-openblas")    // numpy 的本地依赖（--no-deps 不会自动装；缺了手机上一导入 numpy 就报
+            install("chaquopy-libcxx")      // 「_multiarray_umath.so … namespace clns-…」，一代主战者全部失败）
             install("chaquopy-libjpeg")     // pillow 的本地依赖（加了 --no-deps 要手动列出）
             install("chaquopy-freetype")
         }

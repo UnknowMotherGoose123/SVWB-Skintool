@@ -26,6 +26,7 @@ from . import sleeve1
 from . import thirdmod
 from . import gamefs
 from . import hotfix
+from . import hotfix_intl
 from .core import (
     SkinSwapper, detect_game_dirs, find_persistent, game_running,
     norm_faces, norm_styles, norm_parts, norm_custom_cards, custom_cards_sig, norm_foil_scenes,
@@ -34,7 +35,7 @@ from .core import (
 
 APP_ID = 'svwb-skinswap'
 APP_NAME = '影之诗工具箱'
-VERSION = '2.3.6'
+VERSION = '2.3.7'
 # 一代主战者（怀旧服）功能：发版默认隐藏入口；用户自用版需要打开（当前安装的 exe 里是 True）
 CLASSIC_ENABLED = True
 PREFERRED_PORT = 47321
@@ -337,7 +338,48 @@ class Backend:
             if exited:
                 self.refresh_meta()
                 self.keep_fps()
+                self._backup_game_logs()
             self.quit_event.wait(4)
+
+    GAME_LOG_KEEP = 30
+
+    def _backup_game_logs(self):
+        """游戏只留最近两次启动的日志（Player.log / Player-prev.log），被踢回标题后重开两次就没了。
+        游戏退出时和工具启动时各存一份到 数据目录/gamelogs，文件名是日志最后写入的时间，同一份不重复存。
+        2026-12-04 用户：「匹配到人了突然报错然后就被踢到标题」，出事那局的日志已经被覆盖，查不到原因。"""
+        if self.demo or sys.platform != 'win32':
+            return []
+        import glob
+        import shutil
+        low = os.path.join(os.path.expanduser('~'), 'AppData', 'LocalLow')
+        found = [(p, '国服') for p in glob.glob(os.path.join(low, 'netease', '*', 'Player*.log'))
+                 if '影之诗' in p or 'shadowverse' in p.lower()]
+        found += [(p, '国际服') for p in glob.glob(os.path.join(low, 'Cygames', 'ShadowverseWB', 'Player*.log'))]
+        out_dir = os.path.join(self.data_dir, 'gamelogs')
+        saved = []
+        try:
+            for p, tag in found:
+                st = os.stat(p)
+                if st.st_size < 1024:
+                    continue
+                name = time.strftime('%Y%m%d-%H%M%S', time.localtime(st.st_mtime)) + f'_{tag}.log'
+                dst = os.path.join(out_dir, name)
+                if os.path.exists(dst):
+                    continue
+                os.makedirs(out_dir, exist_ok=True)
+                shutil.copyfile(p, dst)
+                saved.append(dst)
+            if saved:
+                logs = sorted(f for f in os.listdir(out_dir) if f.endswith('.log'))
+                for f in logs[:-self.GAME_LOG_KEEP]:
+                    try:
+                        os.remove(os.path.join(out_dir, f))
+                    except OSError:
+                        pass
+                self.log(f'已备份游戏日志 {len(saved)} 份到 {out_dir}', 'debug')
+        except OSError as ex:
+            self.log(f'备份游戏日志失败：{ex}', 'debug')
+        return saved
 
     # ------------------------------------------------------------ state
     def _applied_all(self):
@@ -494,6 +536,9 @@ class Backend:
                           or (self.sw.keepvoice_effective() if self.sw and not self.demo else [])
                           != (sorted(map(int, self.sw.state.get('card_style_keepvoice') or [])) if self.sw and not self.demo else [])
                           or self._classic_plan() != self._classic_applied()
+                          or bool(self._classic_applied() and self.sw and not self.demo
+                                  and self.sw.applied_noframe()
+                                  != sorted(set(self._classic_noframe()) & {a for a, _c in self._classic_plan()}))
                           or bool(self.sw and not self.demo and self.sw.logic_stale())),
                 'classic': self._classic_state(),
                 'cardArt': self._card_art(),
@@ -592,7 +637,7 @@ class Backend:
                            '请选择游戏安装目录，例如 E:\\shadowverse')
         if self.task:
             raise ApiError('正在执行：' + self.task['label'] + '，完成后再更换目录', 409)
-        sw = SkinSwapper(path, self.data_dir, log=lambda m: self.log(m))
+        sw = SkinSwapper(path, self.data_dir, log=lambda m, level='info': self.log(m, level))
         self._sync_sw(sw)
         with self.lock:
             self.sw = sw
@@ -727,7 +772,7 @@ class Backend:
     # ------------------------------------------------------------ 配置方案（保存/载入替换方案和设置）
     PROFILE_KEYS = ('swaps', 'home_swaps', 'sleeves', 'card_art', 'card_quiet', 'card_style', 'card_style_keepvoice',
                     'card_style_voice', 'card_faces', 'classic', 'fps120', 'auto_rescan', 'ui',
-                    'frame_gold', 'foil_scenes', 'names')
+                    'frame_gold', 'foil_scenes', 'names', 'classic_frames', 'classic_noframe')
 
     def _profiles_path(self):
         return os.path.join(self.data_dir, 'profiles.json')
@@ -894,11 +939,18 @@ class Backend:
                         for p in hotfix.repair(sw.data_dir):
                             self.log(f'已修复游戏代码（{p}）：判断高级异画的函数入口损坏，'
                                      '这会导致游戏打开牌组或手牌时卡死', 'ok')
+                        # v2.3.6 及以前：国际服卡面异画补丁跳过了「卡号为 0」的检查，对手的暗牌卡号是 0，
+                        # 一匹配到人就报错退回主页。打开工具时把旧补丁原地改成新写法
+                        if sw.is_intl():
+                            for p in hotfix_intl.upgrade(sw.data_dir):
+                                self.log(f'已修复游戏代码（{p}）：卡面异画补丁会让对战一匹配到人就报错退回主页', 'ok')
                 except Exception as ex:
                     self.log(f'检查游戏代码时出错：{ex}', 'debug')
             if sw is self.sw and (self._engine_swaps() or self._applied_all()) \
                     and not (self.meta_info and self.meta_info.get('broken')):
                 self.auto_check(allow_apply=auto_check and self.cfg.get('auto_rescan', True))
+            if sw is self.sw and not self.running:
+                self._backup_game_logs()
             self._prewarm(sw)
 
         threading.Thread(target=run, daemon=True).start()
@@ -1663,11 +1715,19 @@ class Backend:
         out, seen = [], set()
         for x in self.cfg.get('classic') or []:
             a, c = str(x[0]), str(x[1])
-            if a in seen or not pk or c not in pk.leaders:
+            if a in seen or not pk or c not in pk.leaders or c in classic.EXCLUDED_IDS:
                 continue
             seen.add(a)
             out.append([a, c])
         return out
+
+    def _classic_noframe(self):
+        """选了「不要边框」的目标皮肤（每一组单独选，2026-12-04）。以前只有全局开关：关过的话，当时方案里的各组都算不要。"""
+        if 'classic_noframe' in self.cfg:
+            return [str(x) for x in self.cfg.get('classic_noframe') or []]
+        if self.cfg.get('classic_frames', True) is False:
+            return [a for a, _c in self._classic_plan()]
+        return []
 
     def _classic_applied(self):
         if not self.sw or self.demo:
@@ -1679,6 +1739,8 @@ class Backend:
             return
         sw.classic_pack = self._classic_pack()
         sw.classic = self._classic_plan()
+        sw.classic_frames = True                 # 全局开关不用了，改成每一组单独选（classic_noframe）
+        sw.classic_noframe = set(self._classic_noframe())
         sw.sleeve1 = self._sleeve1_pack()
 
     # ------------------------------------------------------------ 一代卡背数据包（卡背选项卡里当来源用）
@@ -1774,10 +1836,12 @@ class Backend:
 
     def _classic_state(self):
         pk = self._classic_pack()
+        nf = set(self._classic_noframe())
+        nf_done = set(self.sw.applied_noframe()) if self.sw and not self.demo else set()
         return {'pack': {'count': len(pk.leaders), 'made': pk.meta.get('made', ''), 'size': os.path.getsize(pk.path),
                          'texts': bool(pk.meta.get('texts'))} if pk else None,
-                'plan': [{'target': a, 'source': c} for a, c in self._classic_plan()],
-                'applied': [{'target': a, 'source': c} for a, c in self._classic_applied()],
+                'plan': [{'target': a, 'source': c, 'frame': a not in nf} for a, c in self._classic_plan()],
+                'applied': [{'target': a, 'source': c, 'frame': a not in nf_done} for a, c in self._classic_applied()],
                 'importing': bool(self.task and self.task.get('kind') == 'import')}
 
     def classic_payload(self):
@@ -1804,7 +1868,8 @@ class Backend:
         for x in leaders:
             fk = classic.frame_key(x['id'])
             x['frame'] = 'own' if fk == x['id'] else ('group' if fk in ('uma', 'sn') else 'default')
-        return {'leaders': leaders, 'targets': targets, 'special': special, 'frameTargets': frame_targets}
+        return {'leaders': leaders, 'targets': targets, 'special': special, 'frameTargets': frame_targets,
+                'framesOn': self.cfg.get('classic_frames', True) is not False}
 
     def classic_image(self, cid, key):
         pk = self._classic_pack()
@@ -1964,6 +2029,14 @@ class Backend:
             return self._activate_classic(dst, cur)
         return self._start_task('import', '导入数据包', fn)
 
+    def set_classic_frames(self, on):
+        """一代主战者是否连边框一起换（目标是独占专属边框的豪华皮肤时）。改完点「一键替换」生效。"""
+        with self.lock:
+            self.cfg['classic_frames'] = bool(on)
+            self._save_cfg()
+        self._sync_classic(self.sw)
+        return self.state()
+
     def set_classic(self, pairs):
         if not isinstance(pairs, list):
             raise ApiError('pairs 必须是列表')
@@ -1980,8 +2053,10 @@ class Backend:
                 raise ApiError(f'{self._name(a)} 不能放一代主战者（这个皮肤的模型还没下载）')
             seen.add(a)
             out.append([a, c])
+        noframe = sorted({str(p.get('target')) for p in pairs if p.get('frame') is False} & {a for a, _c in out})
         with self.lock:
             self.cfg['classic'] = out
+            self.cfg['classic_noframe'] = noframe
             self._save_cfg()
         self._sync_classic(self.sw)
         return self.state()
@@ -2885,6 +2960,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(b.import_classic(body.get('path')))
             if path == '/api/classic/plan':
                 return self._json(b.set_classic(body.get('pairs')))
+            if path == '/api/classic/frames':
+                return self._json(b.set_classic_frames(body.get('on')))
             if path == '/api/home_swaps':
                 return self._json(b.set_home_swaps(body.get('pairs')))
             if path == '/api/sleeves':

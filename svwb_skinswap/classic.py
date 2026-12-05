@@ -9,7 +9,7 @@ import json
 import re
 
 SPINE_VERSION = '4.2.38'
-ALGO_VER = 'classic-2026.12.04-1'     # 生成算法有变化时改这里，让结果缓存失效
+ALGO_VER = 'classic-2026.12.04-8'     # 生成算法有变化时改这里，让结果缓存失效
 
 
 # ------------------------------------------------------------------ Spine 3.8 JSON → 4.2 JSON
@@ -175,6 +175,8 @@ def _convert_animation(a):
     do = a.get('drawOrder') or a.get('draworder')
     if do:
         out['drawOrder'] = do
+    if 'umaFront' in a:                          # 赛马娘手臂提到最前的标记，写出骨骼前由 uma_front 转成 drawOrder
+        out['umaFront'] = a['umaFront']
     if 'events' in a:
         out['events'] = a['events']
     return out
@@ -1031,6 +1033,8 @@ def rewrite_spine_bundle(data_a, kind, leader, pack, head=None, budget=None):
                 except Exception as ex:
                     print(f'[一代主战者] 一代粒子特效移植失败：{ex!r}', flush=True)
         cur_sk_obj.m_Name = base + '.json'
+        uma_reshow(cur_skel)
+        uma_front(cur_skel)
         sk_bytes = dumps(cur_skel)
         cur_sk_obj.m_Script = sk_bytes
         cur_sk_obj.save()
@@ -1204,7 +1208,11 @@ def sanitize_spine_anims(skel, names=('idle',)):
         a = anims.get(an)
         if not a:
             continue
-        for tr in (a.get('bones') or {}).values():
+        for bn, tr in (a.get('bones') or {}).items():
+            # 只清理原导出的骨骼（b0、b1…）。数据包后加的细分骨骼（2026-12-04 黄金船手臂修正）每根只管几个顶点，
+            # 手指透视缩短时缩放本来就会小于 0.2、切变也大，按这个标准删关键帧反而把形状弄坏
+            if not re.fullmatch(r'b\d+', bn):
+                continue
             for _ in range(SPINE_SANITIZE_ITER):
                 times = sorted({round(t, 4) for kind in ('rotate', 'translate', 'scale', 'shear')
                                 for t, _k in _sp_keys(tr.get(kind))})
@@ -1354,24 +1362,43 @@ def _split_mesh_components(tris):
     return list(comps.values())
 
 
-def _eval_idle_world_pos(sk, atts):
-    """按 setup + idle 首帧骨骼姿态计算每个启用槽的顶点世界坐标 (wx, wy)。"""
+def _eval_idle_world_pos(sk, atts, anim='idle', t=None):
+    """按 setup + 动作 anim 的骨骼姿态计算每个启用槽的顶点世界坐标 (wx, wy)。
+    t 为 None 时取每条时间轴的首个关键帧（原来的 idle 首帧行为）；否则取 time ≤ t 的最后一个关键帧（不插值，够判断正反面）。"""
     import math
     bones = [dict(b) for b in (sk.get('bones') or [])]
     bidx = {b.get('name'): i for i, b in enumerate(bones)}
-    ab = ((sk.get('animations') or {}).get('idle') or {}).get('bones') or {}
+    ab = ((sk.get('animations') or {}).get(anim) or {}).get('bones') or {}
+
+    def key(tl):
+        if t is None:
+            return tl[0]
+        k = tl[0]
+        for x in tl:
+            if x.get('time', 0.0) <= t + 1e-6:
+                k = x
+            else:
+                break
+        return k
     for bn, tl in ab.items():
         if bn not in bidx:
             continue
         b = bones[bidx[bn]]
         if tl.get('rotate'):
-            b['rotation'] = b.get('rotation', 0.0) + tl['rotate'][0].get('angle', tl['rotate'][0].get('value', 0.0))
+            k = key(tl['rotate'])
+            b['rotation'] = b.get('rotation', 0.0) + k.get('angle', k.get('value', 0.0))
         if tl.get('translate'):
-            b['x'] = b.get('x', 0.0) + tl['translate'][0].get('x', 0.0)
-            b['y'] = b.get('y', 0.0) + tl['translate'][0].get('y', 0.0)
+            k = key(tl['translate'])
+            b['x'] = b.get('x', 0.0) + k.get('x', 0.0)
+            b['y'] = b.get('y', 0.0) + k.get('y', 0.0)
         if tl.get('scale'):
-            b['scaleX'] = b.get('scaleX', 1.0) * tl['scale'][0].get('x', 1.0)
-            b['scaleY'] = b.get('scaleY', 1.0) * tl['scale'][0].get('y', 1.0)
+            k = key(tl['scale'])
+            b['scaleX'] = b.get('scaleX', 1.0) * k.get('x', 1.0)
+            b['scaleY'] = b.get('scaleY', 1.0) * k.get('y', 1.0)
+        if t is not None and tl.get('shear'):
+            k = key(tl['shear'])
+            b['shearX'] = b.get('shearX', 0.0) + k.get('x', 0.0)
+            b['shearY'] = b.get('shearY', 0.0) + k.get('y', 0.0)
 
     def bmat(b):
         rot = math.radians(b.get('rotation', 0.0))
@@ -1418,6 +1445,174 @@ def _eval_idle_world_pos(sk, atts):
     return slot_pos, ymax_all
 
 
+# 「内衬后置」（把纯脸插槽之后、看起来盖在眼颊上的小块挪到脸后面）关掉：2026-12-04 用户反馈无声铃鹿等用表情时眼睛没了、
+# 待机刘海缺一块——被挪到脸后面的正是眼睛附近的部件。曼城茶座（用户确认效果正常）从来不走这一步，
+# 用户要求「复刻曼城茶座的做法到所有赛马娘」：只做背面剔除 + 前刘海挪到脸前。
+UMA_BACK_LINING = True
+# 大块刘海挪到脸前时，原来会把其中「看着像穿帮内衬」的一部分三角形留在脸后面 → 被脸挡住，待机时刘海缺一块
+# （2026-12-04 用户：「待机状态下的刘海也没了一部分」）。关掉：整块刘海一起挪到脸前。
+# 2026-12-04 撤回：下面三项（整块挪刘海、表情里固定眼部骨骼、脸插槽多留三角形）离线对照 3D 原版后发现让无声铃鹿变差
+# （思考表情原版是闭眼，固定眼部后变成睁眼斜视；打招呼/称赞眼睛被压低），用户：「最开始都修好了，现在又修烂了」。
+# 恢复成原来的处理，只留真正的 bug 修复。开关留着，环境变量可以临时打开做离线对比。
+UMA_BANG_SPLIT = os.environ.get('UMA_BANG_SPLIT', '1') == '1'
+UMA_FREEZE_EYES = os.environ.get('UMA_FREEZE_EYES', '0') == '1'
+UMA_FACE_EVER_FRONT = os.environ.get('UMA_FACE_EVER_FRONT', '0') == '1'
+# 刘海和后脑勺连成一大块时逐个三角形挑出刘海挪到脸前（2026-12-04 特别周额头一条皮肤色带子）
+UMA_BANG_TRI = False     # 试过，特别周的刘海部件剔除后已碎成小块、颜色也对不上，没效果，先关掉
+
+
+def _tl_at(tl, t, fields, angle=False):
+    """3.8/4.2 JSON 时间轴在 t 的值（线性插值；只有一个关键帧或越界时取端点）。"""
+    if not tl:
+        return None
+    ks = [(k.get('time', 0.0), k) for k in tl]
+    if t <= ks[0][0]:
+        k = ks[0][1]
+        return [k.get(f, 0.0 if f in ('angle', 'value', 'x', 'y') else 1.0) for f in fields]
+    for (t0, k0), (t1, k1) in zip(ks, ks[1:]):
+        if t0 <= t <= t1:
+            u = 0.0 if t1 <= t0 or k0.get('curve') == 'stepped' else (t - t0) / (t1 - t0)
+            return [k0.get(f, 0.0) + (k1.get(f, 0.0) - k0.get(f, 0.0)) * u for f in fields]
+    k = ks[-1][1]
+    return [k.get(f, 0.0) for f in fields]
+
+
+def _flat_bone_mat(b, a, t):
+    """扁平骨骼（都挂在根上）在动作 a 的 t 时刻的 2×3 变换（setup 叠加时间轴）。"""
+    import math
+    tl = (a.get('bones') or {}).get(b['name']) or {}
+    rot = b.get('rotation', 0.0)
+    if tl.get('rotate'):
+        k = tl['rotate'][0]
+        rot += _tl_at(tl['rotate'], t, ['angle' if 'angle' in k else 'value'])[0]
+    x, y = b.get('x', 0.0), b.get('y', 0.0)
+    if tl.get('translate'):
+        dx, dy = _tl_at(tl['translate'], t, ['x', 'y'])
+        x, y = x + dx, y + dy
+    sx, sy = b.get('scaleX', 1.0), b.get('scaleY', 1.0)
+    if tl.get('scale'):
+        ks = tl['scale']
+        mx, my = _tl_at([dict(k, x=k.get('x', 1.0), y=k.get('y', 1.0)) for k in ks], t, ['x', 'y'])
+        sx, sy = sx * mx, sy * my
+    shx, shy = b.get('shearX', 0.0), b.get('shearY', 0.0)
+    if tl.get('shear'):
+        dx, dy = _tl_at(tl['shear'], t, ['x', 'y'])
+        shx, shy = shx + dx, shy + dy
+    r1, r2 = math.radians(rot + shx), math.radians(rot + shy)
+    return (math.cos(r1) * sx, -math.sin(r2) * sy, math.sin(r1) * sx, math.cos(r2) * sy, x, y)
+
+
+def _mat_inv(m):
+    a, b, c, d, x, y = m
+    det = a * d - b * c
+    if abs(det) < 1e-12:
+        return None
+    ia, ib, ic, id_ = d / det, -b / det, -c / det, a / det
+    return (ia, ib, ic, id_, -(ia * x + ib * y), -(ic * x + id_ * y))
+
+
+def freeze_uma_eyes(sk, fps=15.0):
+    """赛马娘 3D 模型闭眼靠表情变形（眼皮盖下来 + 眼线贴图），骨骼动画表达不了：表情里眼睛被盖住、眼线又画不出来，
+    脸上就只剩一块皮肤（2026-12-04 用户：无声铃鹿等用表情时眼睛没了；曼城茶座的表情本来就不闭眼，所以正常）。
+    做法：找出只带动眼睛那一带的骨骼（脸插槽里主要影响脸框 45%～80% 高度的骨骼 + 整个落在这一带的小插槽的骨骼，
+    不含头骨），在除待机以外的动作里改成「头骨当前变换 × 待机首帧时它相对头骨的变换」——眼睛跟着头动，保持睁眼。
+    骨骼都直接挂在根上（每根每帧单独拟合），所以要按头骨换算，不能直接抄待机的数值。返回改了几根骨骼。"""
+    import math
+    skins = sk.get('skins') or []
+    default = next((x for x in skins if x.get('name') == 'default'), None) if isinstance(skins, list) else None
+    anims = sk.get('animations') or {}
+    if not default or 'idle' not in anims:
+        return 0
+    atts = default.get('attachments') or {}
+    bones = sk.get('bones') or []
+    if any(b.get('parent') not in (None, bones[0].get('name')) for b in bones[1:]):
+        return 0                                    # 不是扁平骨骼（不是这套导出的数据），不动
+
+    def verts(att):
+        v, i, out = att.get('vertices') or [], 0, []
+        while i < len(v):
+            c = int(v[i])
+            out.append([(int(v[i + 1 + 4 * k]), v[i + 4 + 4 * k]) for k in range(c)])
+            i += 1 + 4 * c
+        return out
+    slots = [x for x in sk.get('slots') or [] if x.get('attachment') and not x['name'].endswith('_o')
+             and (atts.get(x['name']) or {}).get(x['attachment'])]
+    if not slots:
+        return 0
+
+    def att_of(x):
+        return atts[x['name']][x['attachment']]
+    face = max(slots, key=lambda x: (min(att_of(x).get('uvs', [1])[0::2] or [1]) < 0.15) * len(att_of(x).get('triangles') or []))
+    fatt = att_of(face)
+    if len(fatt.get('triangles') or []) < 900 * 3:
+        return 0
+    wp = _eval_idle_world_pos(sk, atts)[0]
+    fpos = wp.get(face['name'])
+    fv = verts(fatt)
+    if not fpos or len(fpos) != len(fv):
+        return 0
+    tot, inband = {}, {}
+    for vw in fv:
+        for b, x in vw:
+            tot[b] = tot.get(b, 0.0) + x
+    head = max(tot, key=tot.get)
+    ys = [p[1] for p in fpos]
+    xs = [p[0] for p in fpos]
+    y0, y1 = min(ys) + 0.45 * (max(ys) - min(ys)), min(ys) + 0.80 * (max(ys) - min(ys))
+    for vw, p in zip(fv, fpos):
+        if y0 <= p[1] <= y1:
+            for b, x in vw:
+                inband[b] = inband.get(b, 0.0) + x
+    chosen = {b for b, x in inband.items() if b != head and x > 0.8 * tot[b] and tot[b] > 0.5}
+    for x in slots:
+        if x is face or len(att_of(x).get('triangles') or []) > 1800:
+            continue
+        ps = wp.get(x['name'])
+        if not ps:
+            continue
+        inside = sum(1 for p in ps if y0 - 5 <= p[1] <= y1 + 5 and min(xs) <= p[0] <= max(xs)) / len(ps)
+        if inside > 0.95:
+            for vw in verts(att_of(x)):
+                for b, _w in vw:
+                    if b != head:
+                        chosen.add(b)
+    if not chosen:
+        return 0
+    hb = bones[head]
+    idle = anims['idle']
+    mh0_inv = _mat_inv(_flat_bone_mat(hb, idle, 0.0))
+    if mh0_inv is None:
+        return 0
+    rel = {b: _mat_mul(mh0_inv, _flat_bone_mat(bones[b], idle, 0.0)) for b in chosen}
+    for an, a in anims.items():
+        if an == 'idle':
+            continue
+        dur = max([k.get('time', 0.0) for tl in (a.get('bones') or {}).values() for kk in tl.values() for k in kk] or [0.0])
+        n = max(1, int(round(dur * fps)))
+        times = [round(dur * j / n, 4) for j in range(n + 1)]
+        mh = [_flat_bone_mat(hb, a, t) for t in times]
+        abones = a.setdefault('bones', {})
+        for b in chosen:
+            bd = bones[b]
+            rk, tk, sk_, shk = [], [], [], []
+            prev = None
+            for t, m in zip(times, mh):
+                aa, bb, cc, dd, x, y = _mat_mul(m, rel[b])
+                sx, sy = math.hypot(aa, cc), math.hypot(bb, dd)
+                r = math.degrees(math.atan2(cc, aa))
+                shy = (math.degrees(math.atan2(-bb, dd)) - r + 180.0) % 360.0 - 180.0
+                ang = r - bd.get('rotation', 0.0)
+                if prev is not None:
+                    ang = prev + ((ang - prev + 180.0) % 360.0 - 180.0)
+                prev = ang
+                rk.append({'time': t, 'angle': round(ang, 3)})
+                tk.append({'time': t, 'x': round(x - bd.get('x', 0.0), 3), 'y': round(y - bd.get('y', 0.0), 3)})
+                sk_.append({'time': t, 'x': round(sx / (bd.get('scaleX', 1.0) or 1.0), 5), 'y': round(sy / (bd.get('scaleY', 1.0) or 1.0), 5)})
+                shk.append({'time': t, 'x': round(-bd.get('shearX', 0.0), 3), 'y': round(shy - bd.get('shearY', 0.0), 3)})
+            abones[bd['name']] = {'rotate': rk, 'translate': tk, 'scale': sk_, 'shear': shk}
+    return len(chosen)
+
+
 def clean_uma_spine(sk, page_img, ref_img, meta):
     """修正赛马娘 3D→2D Spine 网格的双面背面穿帮、前发被脸遮挡以及纯脸槽后方遮眼内衬。
 
@@ -1432,6 +1627,9 @@ def clean_uma_spine(sk, page_img, ref_img, meta):
         return 0
     atts = default_skin.get('attachments') or {}
     slots = sk.get('slots') or []
+    # 数据包里已按 3D 深度分好层的（脸前的刘海拆成 *_zf、眉毛拆成 *_zm，见开发辅助 face_fix.py）：
+    # 不再按参考帧颜色猜刘海、挪内衬（2、3 步），那两步会把侧面头发误挪到脸前（特别周左眼旁的深色楔形）
+    layered = any(re.search(r'_z[fm](_o)?$', s.get('name') or '') for s in slots)
     slot_pos, ymax_all = _eval_idle_world_pos(sk, atts)
 
     head_cutoff = ymax_all - 300.0
@@ -1474,6 +1672,26 @@ def clean_uma_spine(sk, page_img, ref_img, meta):
 
     fx0, fx1, fy0, fy1 = face_box if face_box else (0.0, 0.0, 0.0, 0.0)
     forehead_y = fy0 + 0.55 * (fy1 - fy0)
+    # 脸只有一层（不是双面网格），闭眼时上眼皮翻到正面、待机时是折起来的背面：只看待机首帧会把闭眼的眼皮和眼线剔掉
+    # （2026-12-04 用户：无声铃鹿用「思考」等表情时眼睛没了）。脸插槽在任何动作的任何采样帧里朝正面过的三角形都保留。
+    face_ever_front = {}
+    if face_idx is not None and UMA_FACE_EVER_FRONT:
+        fsn = slots[face_idx].get('name')
+        fatt = (atts.get(fsn) or {}).get(slots[face_idx].get('attachment') or '')
+        if fatt:
+            ft = fatt['triangles']
+            ever = set()
+            for an_, a_ in (sk.get('animations') or {}).items():
+                dur = max([k.get('time', 0.0) for tl in (a_.get('bones') or {}).values() for kk in tl.values() for k in kk] or [0.0])
+                for j in range(12):
+                    ps = _eval_idle_world_pos(sk, atts, an_, dur * j / 11)[0].get(fsn)
+                    if not ps:
+                        continue
+                    for q in range(len(ft) // 3):
+                        a0, a1, a2 = ps[ft[3 * q]], ps[ft[3 * q + 1]], ps[ft[3 * q + 2]]
+                        if (a1[0] - a0[0]) * (a2[1] - a0[1]) - (a1[1] - a0[1]) * (a2[0] - a0[0]) < -0.5:
+                            ever.add(q)
+            face_ever_front[fsn] = ever
     culled = 0
     reordered = 0
     existing_names = {s.get('name') for s in slots}
@@ -1485,7 +1703,9 @@ def clean_uma_spine(sk, page_img, ref_img, meta):
         an = s.get('attachment') or ''
         pos = slot_pos.get(sn)
         att = (atts.get(sn) or {}).get(an)
-        if not pos or not att:
+        if not pos or not att or s.get('umaDyn'):
+            # umaDyn：数据包里已按 3D 逐帧算好「哪些三角形朝前、按什么顺序画」的插槽（动作里切换附件），
+            # 不能再按待机首帧静态剔除（2026-12-04 黄金船：表情里手翻转后一半的面被剔错，手碎成一片片）
             new_slots.append(s)
             continue
         tris = att['triangles']
@@ -1494,10 +1714,11 @@ def clean_uma_spine(sk, page_img, ref_img, meta):
         cr, cg, cb = [int(col_hex[j:j + 2], 16) / 255.0 for j in (0, 2, 4)]
 
         neg_tris, pos_cnt = [], 0
+        ever = face_ever_front.get(sn, set()) if idx == face_idx else set()
         for t in range(len(tris) // 3):
             i0, i1, i2 = tris[3 * t], tris[3 * t + 1], tris[3 * t + 2]
             wa = (pos[i1][0] - pos[i0][0]) * (pos[i2][1] - pos[i0][1]) - (pos[i1][1] - pos[i0][1]) * (pos[i2][0] - pos[i0][0])
-            if wa < 0:
+            if wa < 0 or t in ever:
                 neg_tris.append((i0, i1, i2))
             else:
                 pos_cnt += 1
@@ -1512,7 +1733,7 @@ def clean_uma_spine(sk, page_img, ref_img, meta):
 
         stay_tris = kept
         # A) idx < face_idx：提升本应在脸上方的前发与大型刘海组件至 face_idx 之后
-        if face_idx is not None and idx < face_idx and not sn.endswith('_o'):
+        if face_idx is not None and idx < face_idx and not sn.endswith('_o') and not layered:
             stay_tris, lift_tris = [], []
             for c_tris in _split_mesh_components(kept):
                 cxs = [pos[tri[k]][0] for tri in c_tris for k in range(3)]
@@ -1548,10 +1769,20 @@ def clean_uma_spine(sk, page_img, ref_img, meta):
                     is_big = len(c_tris) >= 120 and fh_tot >= 15 and fh_match / fh_tot >= 0.62
                     if is_v10 or is_big:
                         for tri, (cy, d, valid_s) in zip(c_tris, tri_dists):
-                            if is_big and not is_v10 and valid_s and cy < fy0 + 0.56 * (fy1 - fy0) and d > 80.0:
+                            if UMA_BANG_SPLIT and is_big and not is_v10 and valid_s and cy < fy0 + 0.56 * (fy1 - fy0) and d > 80.0:
                                 stay_tris.append(tri)
                             else:
                                 lift_tris.append(tri)
+                        continue
+                    if UMA_BANG_TRI and len(c_tris) >= 120:
+                        # 刘海和后脑勺头发连成一大块（特别周：都挂在头骨上，整块按平均深度排在脸后面，额头皮肤盖住刘海）：
+                        # 整块不能挪（后脑勺会盖住脸），逐个三角形看——在脸框眼睛以上的部分，颜色和 3D 原版画面同位置一致
+                        # （说明原版这里看得到头发，就是刘海）的挪到脸前，其余留在后面
+                        for tri, (cy, d, valid_s) in zip(c_tris, tri_dists):
+                            if valid_s and cy >= fy0 + 0.45 * (fy1 - fy0) and d <= 35.0:
+                                lift_tris.append(tri)
+                            else:
+                                stay_tris.append(tri)
                         continue
                 stay_tris.extend(c_tris)
             if lift_tris:
@@ -1566,7 +1797,7 @@ def clean_uma_spine(sk, page_img, ref_img, meta):
                 front_slots.append(dict(s, name=new_sn, attachment=new_sn))
 
         # B) idx > face_idx：仅在分离纯脸槽（face_is_pure）中把误排眼颊前的内衬小块退到 face 之前
-        elif face_idx is not None and face_is_pure and idx > face_idx and face_box:
+        elif UMA_BACK_LINING and face_idx is not None and face_is_pure and idx > face_idx and face_box and not layered:
             stay_tris, hidden_tris = [], []
             for c_tris in _split_mesh_components(kept):
                 cxs = [pos[tri[k]][0] for tri in c_tris for k in range(3)]
@@ -1664,6 +1895,9 @@ def classic_idle(leader, pack=None):
         n = sanitize_spine_anims(sp[0])
         if n:
             print(f'[一代主战者] 骨骼待机动作清理拟合退化的关键帧 {n} 个', flush=True)
+        ne = freeze_uma_eyes(sp[0]) if UMA_FREEZE_EYES else 0
+        if ne:
+            print(f'[一代主战者] 赛马娘表情里眼部骨骼保持睁眼姿势 {ne} 根', flush=True)
         nc = clean_uma_spine(sp[0], sp[1], frames[0], meta)
         if nc:
             print(f'[一代主战者] 赛马娘骨骼背面剔除与前后层重排处理 {nc} 项', flush=True)
@@ -1874,6 +2108,133 @@ def static_idle(sv1, leader, img, atlas_text, kind='class', budget=None, pack=No
     return canvas, text
 
 
+UMA_RESHOW = 0.25       # 进化等「赛马娘缩成 0」的动作，结尾这么多秒里把赛马娘淡入回来
+
+
+def _anim_end(a):
+    """4.2 JSON 动作的时长（所有关键帧里最大的 time）。"""
+    t = 0.0
+
+    def walk(x):
+        nonlocal t
+        if isinstance(x, dict):
+            if isinstance(x.get('time'), (int, float)):
+                t = max(t, float(x['time']))
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(a)
+    return t
+
+
+def _draw_decode(setup, offsets):
+    """Spine drawOrder 偏移 → 这一帧的完整插槽顺序（照 Spine 运行库）。"""
+    n = len(setup)
+    pos = {s: i for i, s in enumerate(setup)}
+    order = [-1] * n
+    unchanged = []
+    orig = 0
+    for e in sorted(offsets, key=lambda e: pos[e['slot']]):
+        si = pos[e['slot']]
+        while orig != si:
+            unchanged.append(orig)
+            orig += 1
+        order[orig + e['offset']] = orig
+        orig += 1
+    while orig < n:
+        unchanged.append(orig)
+        orig += 1
+    ui = len(unchanged)
+    for i in range(n - 1, -1, -1):
+        if order[i] == -1:
+            ui -= 1
+            order[i] = unchanged[ui]
+    return [setup[i] for i in order]
+
+
+def _draw_encode(setup, order):
+    """完整插槽顺序 → Spine drawOrder 偏移（先试只写变了位置的，解不回来就全写）。"""
+    pos = {s: i for i, s in enumerate(setup)}
+    offs = [{'slot': s, 'offset': i - pos[s]} for i, s in enumerate(order)]
+    offs.sort(key=lambda e: pos[e['slot']])
+    short = [e for e in offs if e['offset']]
+    if _draw_decode(setup, short) == order:
+        return short
+    return offs
+
+
+def uma_front(skel):
+    """赛马娘手臂提到最前：数据包按 3D 深度逐帧算好「哪几个手臂/手插槽此时在身前」（动作里的 umaFront），
+    这里按最终的插槽列表把它们移到赛马娘所有插槽的最前面，其余插槽保持冻结的顺序（不会像逐帧 drawOrder 那样让耳朵闪）。
+    （2026-12-04 用户：黄金船称赞/吃惊时手被身体、蝴蝶结挡住，碎成一片片。）
+    有这个标记时，其它没有 drawOrder 的动作补一个「回到默认顺序」的起始帧，免得做完表情手一直停在前面。返回改了几个动作。"""
+    anims = skel.get('animations') or {}
+    for s in skel.get('slots') or []:
+        s.pop('umaDyn', None)                     # 数据包内部用的标记，不写进游戏的骨骼
+    if not any('umaFront' in a for a in anims.values()):
+        return 0
+    slots = skel.get('slots') or []
+    setup = [s['name'] for s in slots]
+    uma = [s['name'] for s in slots if s.get('bone') == 'uma']
+    n = 0
+    for a in anims.values():
+        keys = a.pop('umaFront', None)
+        if keys is None:
+            a.setdefault('drawOrder', [{'time': 0}])
+            continue
+        do = []
+        for k in keys:
+            fs = set(k.get('slots') or [])
+            front = [x for x in setup if x in fs]
+            t = k.get('time', 0)
+            if not front or not uma:
+                do.append({'time': t})
+                continue
+            rest = [x for x in setup if x not in fs]
+            last = next((x for x in reversed(uma) if x not in fs), None)
+            p = rest.index(last) + 1 if last else len(rest)
+            offs = _draw_encode(setup, rest[:p] + front + rest[p:])
+            do.append({'time': t, 'offsets': offs} if offs else {'time': t})
+        a['drawOrder'] = do
+        n += 1
+    return n
+
+
+def uma_reshow(skel):
+    """赛马娘骨骼动画版：进化（10_extra_*）这类动作把赛马娘缩成 0、换成全屏进化画面，
+    原来动作结束时露出来的是官方静态立绘（body），而且游戏没马上切回待机时就一直是静态图/空的
+    （2026-12-04 用户：「进化之后模型消失」「用表情时模型消失」）。改成：结尾 UMA_RESHOW 秒把赛马娘淡入回来，
+    静态立绘保持隐藏。返回改了几个动作。"""
+    if not any(b.get('name') == 'uma' for b in skel.get('bones', [])):
+        return 0
+    att0 = {s_['name']: s_.get('attachment') for s_ in skel.get('slots', []) if s_.get('bone') == 'uma'}
+    n = 0
+    for name, a in (skel.get('animations') or {}).items():
+        if not name.startswith('10_'):
+            continue                              # 只管进化（10_extra_*）：其它动作该显示什么由 _merge_spine 决定
+        sc = ((a.get('bones') or {}).get('uma') or {}).get('scale')
+        if not sc or sc[0].get('x', 1) != 0:
+            continue
+        end = _anim_end(a)
+        if end <= UMA_RESHOW:
+            continue
+        t0 = round(end - UMA_RESHOW, 4)
+        # 阶梯曲线：t0 之前一直是 0，t0 直接回到原尺寸（这时全屏进化画面正在淡出，盖着它，不会像「蹦出来」）
+        a['bones']['uma']['scale'] = [{'x': 0, 'y': 0, 'curve': 'stepped'}, {'time': t0, 'x': 1, 'y': 1}]
+        sl = a.setdefault('slots', {})
+        for sn, att in att0.items():
+            if att:
+                tl = sl.setdefault(sn, {}).setdefault('attachment', [])
+                tl[:] = [k for k in tl if k.get('time', 0) < t0] + [{'time': t0, 'name': att}]
+        body = sl.get('body', {}).get('attachment')
+        if body:
+            sl['body']['attachment'] = [{'time': 0, 'name': None}]
+        n += 1
+    return n
+
+
 def _merge_spine(sv1, sk, bx0, by0, w, h):
     """骨骼动画版（Spine 3.8 dict：骨骼 b0…、插槽/附件 p…、网格 path=all、坐标 x = 立绘像素 x − 512、y = 1024 − 像素 y）
     并进赛马娘静态骨骼 sv1（原地修改）：骨骼挂在新的 uma 骨骼下（换算到 sv1 的坐标：官方立绘裁切框左上角 = (−w/2, h)），
@@ -1897,8 +2258,10 @@ def _merge_spine(sv1, sk, bx0, by0, w, h):
     mine = []
     for s_ in sk['slots']:
         d_ = dict(s_, name=ren(s_['name']), bone='uma')
-        if 'attachment' in d_:
+        if d_.get('attachment'):                  # 动态插槽初始可能没有附件（null），保持为空
             d_['attachment'] = ren(d_['attachment'])
+        else:
+            d_.pop('attachment', None)
         mine.append(d_)
     sv1['slots'] = slots[:bi + 1] + mine + slots[bi + 1:]
     default = next(s_ for s_ in sv1['skins'] if s_.get('name') == 'default')
@@ -1925,13 +2288,34 @@ def _merge_spine(sv1, sk, bx0, by0, w, h):
         na = {'bones': {ren(bn): tl for bn, tl in a.get('bones', {}).items()},
               'slots': {'body': {'attachment': [{'time': 0, 'name': None}]}}}
         na['bones']['uma'] = {'scale': [{'time': 0, 'x': 1, 'y': 1}]}
+        for sn, tls in (a.get('slots') or {}).items():  # 动态剔除插槽的附件切换（插槽名、附件名都要换成合并后的）
+            if sn not in have:
+                continue
+            na['slots'][ren(sn)] = {kind: ([dict(k, name=ren(k['name']) if k.get('name') else None) for k in keys]
+                                           if kind == 'attachment' else keys) for kind, keys in tls.items()}
+        if a.get('umaFront'):                     # 数据包里按 3D 深度算好的「手臂在身前」时间段（插槽名换成合并后的）
+            na['umaFront'] = [{'time': k.get('time', 0), 'slots': [ren(x) for x in k.get('slots', [])]}
+                              for k in a['umaFront']]
         # 不拷贝逐帧 drawOrder：导出器按每帧深度估的前后顺序噪声很大（待机 95 帧里有几千次插槽互换），
         # 头发丝/耳朵会一帧在前一帧在后地跳（2026-12-02 用户：「头顶的耳朵一会在前面一会在后面」）。
         # 冻结成固定的插槽顺序，所有动作都用同一套前后关系。
         anims[an] = na
+    # 导出数据里缺的表情（黄金船只导出了 7 个动作）用她自己的待机动画顶上，全程都是骨骼动画，
+    # 不退回官方静态立绘（2026-12-04：曼城茶座 11 个动作齐全所以从来没这个问题）
+    emote_like = {'greet', 'damage', 'positive', 'positive_2', 'negative', 'negative_2', 'negative_2_a', 'shock',
+                  'think', 'extra_2'}
+    base_an = 'idle' if 'idle' in sk['animations'] else next(iter(sk['animations']), None)
+    if base_an:
+        for an in emote_like:
+            if an in anims and an not in sk['animations']:
+                na = copy.deepcopy(anims[base_an])
+                for k in ('events',):
+                    if k in anims[an]:
+                        na[k] = anims[an][k]
+                anims[an] = na
     u_slots = [ren(s_['name']) for s_ in sk['slots'] if s_.get('attachment')]
     for an, a in anims.items():
-        if an not in sk['animations']:
+        if an not in sk['animations'] and an not in emote_like:
             a.setdefault('bones', {})['uma'] = {'scale': [{'time': 0, 'x': 0, 'y': 0}]}
             sl_a = a.setdefault('slots', {})
             for usn in u_slots:
@@ -3085,8 +3469,10 @@ CLASSIC_FRAME_KEYS = frozenset({
     '4002', '4201', '4413', '4601', '4602', '4603', '4604', '4606',
     '4607', '4608', '4615',
 })
-# 赛马娘（3601..3608, 3617）已通过 clean_uma_spine 修正双面剔除与前发/眼颊分层，全员可选
-EXCLUDED_IDS = frozenset()
+# 赛马娘（3601..3608, 3617）：3D 转 2D 的效果还在优化，暂时从可选里移除（2026-12-04 用户要求，界面上有黄色提醒）。
+# 列表里不显示、已存的方案不生效（下次替换会把之前换上的赛马娘还原）。优化好之后把这里清空即可。
+UMA_IDS = frozenset({'3601', '3602', '3603', '3604', '3605', '3606', '3607', '3608', '3617'})
+EXCLUDED_IDS = UMA_IDS
 _FRAME_ZIP_LOCK = None
 
 

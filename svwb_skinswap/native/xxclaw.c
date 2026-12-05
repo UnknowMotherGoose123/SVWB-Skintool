@@ -5,12 +5,33 @@
  *   让 rotl(v1,1)+rotl(v2,7) = cA、rotl(v3,12)+rotl(v4,18) = cB 保持不变（v2 由 v1 算出、v4 由 v3 算出），
  *   前向 Φ(v1) = 合并完 v1、v2 后的 h；后向 Ψ(v3) = 从目标值倒推掉 v4、v3 两次合并后应有的 h。
  *   找 Φ(x) = Ψ(y)：64 位上的爪碰撞，用 van Oorschot–Wiener 并行碰撞搜索（区分点），约 2^33 次运算，多线程几秒。
- * 编译：cl /O2 /LD xxclaw.c /Fe:xxclaw.dll
+ * 编译：Windows  cl /O2 /LD xxclaw.c /Fe:xxclaw.dll
+ *       安卓    <NDK>/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android24-clang -O3 -shared -fPIC xxclaw.c -o libxxclaw.so
+ *       （2026-12-05 加：手机版原来没有这个组件，长度除以 32 余数不到 8 的语音包只能保留二代原语音）
  */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
 #include <windows.h>
+#define EXPORT __declspec(dllexport)
+#define THREAD_RET DWORD WINAPI
+#define THREAD_ARG LPVOID
+#else
+/* 安卓 / Linux：pthread + GCC 原子操作，语义和 Windows 那套一样 */
+#include <pthread.h>
+#define EXPORT __attribute__((visibility("default")))
+#define THREAD_RET void *
+#define THREAD_ARG void *
+typedef int32_t LONG;
+typedef int64_t LONG64;
+typedef pthread_mutex_t CRITICAL_SECTION;
+#define EnterCriticalSection(m) pthread_mutex_lock(m)
+#define LeaveCriticalSection(m) pthread_mutex_unlock(m)
+#define InitializeCriticalSection(m) pthread_mutex_init(m, NULL)
+#define DeleteCriticalSection(m) pthread_mutex_destroy(m)
+#define InterlockedExchangeAdd64(p, v) __atomic_fetch_add((p), (v), __ATOMIC_SEQ_CST)
+#endif
 
 #define P1 0x9E3779B185EBCA87ULL
 #define P2 0xC2B2AE3D27D4EB4FULL
@@ -86,7 +107,7 @@ static int resolve(uint64_t a, uint64_t la, uint64_t b, uint64_t lb, uint64_t fl
     return 0;
 }
 
-static DWORD WINAPI worker(LPVOID arg) {
+static THREAD_RET worker(THREAD_ARG arg) {
     uint64_t s = g_seed ^ ((uint64_t)(uintptr_t)arg * 0xA0761D6478BD642FULL);
     while (!g_done && (uint64_t)g_work < g_limit) {
         uint64_t gen = (uint64_t)g_gen, fl = g_flavor;
@@ -123,7 +144,7 @@ static DWORD WINAPI worker(LPVOID arg) {
 
 /* 找 x、y 使 Φ(x) = Ψ(y)。T：4 次合并之后应有的 h；cA、cB 见上；limit：最多走多少步（0 = 不限）。
  * 返回 1 找到（x → v1，y → v3），0 没找到。 */
-__declspec(dllexport) int xxclaw(uint64_t T, uint64_t cA, uint64_t cB, uint64_t seed, uint64_t limit,
+EXPORT int xxclaw(uint64_t T, uint64_t cA, uint64_t cB, uint64_t seed, uint64_t limit,
                                  int threads, uint64_t *x, uint64_t *y) {
     uint64_t inv = P1;
     for (int i = 0; i < 6; i++) inv *= 2 - P1 * inv;
@@ -137,10 +158,19 @@ __declspec(dllexport) int xxclaw(uint64_t T, uint64_t cA, uint64_t cB, uint64_t 
     InitializeCriticalSection(&g_cs);
     if (threads < 1) threads = 1;
     if (threads > 64) threads = 64;
+#ifdef _WIN32
     HANDLE hs[64];
     for (int i = 0; i < threads; i++) hs[i] = CreateThread(NULL, 0, worker, (LPVOID)(uintptr_t)(i + 1), 0, NULL);
     WaitForMultipleObjects(threads, hs, TRUE, INFINITE);
     for (int i = 0; i < threads; i++) CloseHandle(hs[i]);
+#else
+    pthread_t hs[64];
+    int started = 0;
+    for (int i = 0; i < threads; i++)
+        if (pthread_create(&hs[started], NULL, worker, (void *)(uintptr_t)(i + 1)) == 0) started++;
+    if (!started) worker((void *)(uintptr_t)1);        /* 一个线程都开不了就在当前线程跑 */
+    for (int i = 0; i < started; i++) pthread_join(hs[i], NULL);
+#endif
     DeleteCriticalSection(&g_cs);
     free(g_tab);
     if (!g_done) return 0;
@@ -148,4 +178,4 @@ __declspec(dllexport) int xxclaw(uint64_t T, uint64_t cA, uint64_t cB, uint64_t 
     return phi(g_x) == psi(g_y);
 }
 
-__declspec(dllexport) uint64_t xxclaw_work(void) { return (uint64_t)g_work; }
+EXPORT uint64_t xxclaw_work(void) { return (uint64_t)g_work; }

@@ -626,3 +626,64 @@ def parse_animations(sk):
     if r.p != len(sk.data):
         raise SpineError(f'动画段长度不符 {r.p} != {len(sk.data)}')
     return out
+
+# ---------------- 补齐缺少的动作 ----------------
+# 只在剧情 / 地城里出现的主战者（地城 NPC 9011…、1301 开花、1307 渊、1334 伽蓝等）骨骼里动作不全：
+# 很多只有待机、受伤、10_extra_b*，没有玩家进化用的 10_extra_a*、表情和结算动作（伽蓝反过来没有 10_extra_b*）。
+# 拿它们当来源换到玩家的皮肤上，游戏进化时 SetAnimation 找不到动作，主战者模型直接消失
+# （2026-12-04 用户：「把主战者替换成只在剧情或地城出现的，进化之后主战者模型消失」）。
+# 补法：按下面的顺序找来源里已有的最接近的动作，把它的数据原样复制一份、换个名字追加到动作段末尾。
+PLAYER_ANIMS = (
+    '00_idle', '01_damage_1', '01_damage_2', '01_damage_3', '01_damage_4', '01_damage_5',
+    '02_lose_1', '02_lose_2', '03_hello', '04_thanks', '05_good', '06_sorry', '07_shock', '08_think',
+    '09_excite', '10_extra_a1', '10_extra_a2', '10_extra_a3', '10_extra_b1', '10_extra_b2', '10_extra_b3',
+    '11_result_win', '11_result_win_loop', '12_result_lose_loop')
+# 表情、结算这些来源本来就没有，用待机补（只为了不让游戏找不到动作）：复制大动作会让骨骼变大好几 MB，挤掉贴图的空间
+_EMOTE_FALLBACK = ('00_idle',)
+
+
+def _anim_fallbacks(name):
+    if name.startswith('10_extra_a'):
+        return ('10_extra_b' + name[10:], '10_extra_a1', '10_extra_b1')
+    if name.startswith('10_extra_b'):
+        return ('10_extra_a' + name[10:], '10_extra_b1', '10_extra_a1')
+    if name.startswith('01_damage_'):
+        return ('01_damage_1', '00_idle')
+    if name == '02_lose_2':
+        return ('02_lose_1', '00_idle')
+    if name == '09_excite':
+        return ('09_excite_b', '09_excite_2', '00_idle')
+    if name in ('03_hello', '04_thanks', '05_good', '06_sorry', '07_shock', '08_think'):
+        return _EMOTE_FALLBACK
+    if name == '11_result_win':
+        return ('00_idle',)
+    if name in ('11_result_win_loop', '12_result_lose_loop'):
+        return ('00_idle',)
+    return ('00_idle',)
+
+
+def add_missing_animations(skel, want=PLAYER_ANIMS):
+    """二进制骨骼里缺少 want 中的动作时，复制最接近的已有动作补上。返回 (新数据或 None, [(补的动作, 用的哪个)])。"""
+    sk = Skel(skel)
+    have = {n: (s, e) for n, s, e in sk.animations}
+    if not have:
+        return None, []
+    data = sk.data
+    added, blocks = [], []
+    for name in want:
+        if name in have:
+            continue
+        src = next((x for x in _anim_fallbacks(name) if x in have), None) or sk.first_anim
+        s, e = have[src]
+        r = _R(data, s)
+        r.string()                       # 跳过原名字，后面的时间轴数据原样复制
+        enc = name.encode('utf-8')
+        blocks.append(_uvarint(len(enc) + 1) + enc + data[r.p:e])
+        added.append((name, src))
+    if not added:
+        return None, []
+    r = _R(data, sk.anim_pos)
+    n = r.varint()
+    out = data[:sk.anim_pos] + _uvarint(n + len(blocks)) + data[r.p:] + b''.join(blocks)
+    Skel(out)                            # 改完完整解析一遍，确认结构没坏
+    return out, added
